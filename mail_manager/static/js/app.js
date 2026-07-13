@@ -205,6 +205,9 @@ export function bootstrap(doc = document, api = new ApiClient()) {
   let revealRequestVersion = 0;
   let verifyRequestVersion = 0;
   let authEpoch = 0;
+  let authOperationVersion = 0;
+  let logoutBarrier = Promise.resolve();
+  let logoutPending = false;
 
   const loginView = doc.querySelector("#login-view");
   const dashboard = doc.querySelector("#dashboard");
@@ -255,8 +258,11 @@ export function bootstrap(doc = document, api = new ApiClient()) {
     }
   }
 
-  function invalidateSession() {
+  function invalidateSession({ invalidateAuthOperation = true } = {}) {
     authEpoch += 1;
+    if (invalidateAuthOperation) {
+      authOperationVersion += 1;
+    }
     api.abortAll();
     cancelAccountLoads(state);
     mailRequestVersion += 1;
@@ -364,12 +370,18 @@ export function bootstrap(doc = document, api = new ApiClient()) {
 
   loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const loginVersion = ++authOperationVersion;
+    await logoutBarrier;
+    if (loginVersion !== authOperationVersion) {
+      return;
+    }
     const loginEpoch = authEpoch;
     try {
       const result = await api.post("/api/login", { password: loginPassword.value });
-      if (loginEpoch !== authEpoch) {
+      if (loginEpoch !== authEpoch || loginVersion !== authOperationVersion) {
         return;
       }
+      authEpoch += 1;
       api.setCsrfToken(result.csrfToken);
       loginPassword.value = "";
       showAuthenticated(true);
@@ -381,14 +393,18 @@ export function bootstrap(doc = document, api = new ApiClient()) {
 
   doc.querySelector("#logout-button").addEventListener("click", async () => {
     invalidateSession();
+    logoutPending = true;
     const logoutRequest = api.post("/api/logout", {});
     api.clearCsrfToken();
-    try {
-      await logoutRequest;
-    } catch (error) {
+    const currentBarrier = logoutRequest.catch((error) => {
       if (error?.code !== "ABORTED") {
         setStatus(status, errorMessage(error), "error");
       }
+    });
+    logoutBarrier = currentBarrier;
+    await currentBarrier;
+    if (logoutBarrier === currentBarrier) {
+      logoutPending = false;
     }
   });
 
@@ -661,16 +677,17 @@ export function bootstrap(doc = document, api = new ApiClient()) {
   });
 
   api.addEventListener("unauthorized", () => {
-    invalidateSession();
+    invalidateSession({ invalidateAuthOperation: !logoutPending });
     api.clearCsrfToken();
     setStatus(status, "会话已失效，请重新登录", "error");
   });
 
   (async () => {
     const checkEpoch = authEpoch;
+    const checkVersion = authOperationVersion;
     try {
       const auth = await api.get("/api/check-auth");
-      if (checkEpoch !== authEpoch) {
+      if (checkEpoch !== authEpoch || checkVersion !== authOperationVersion) {
         return;
       }
       if (!auth.authenticated) {

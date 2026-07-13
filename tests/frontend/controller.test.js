@@ -51,13 +51,19 @@ class FakeApi extends EventTarget {
 }
 
 
-async function loadPage(api = new FakeApi()) {
+async function mountPage(api = new FakeApi()) {
   const html = await fs.readFile("mail_manager/static/index.html", "utf8");
   const parsed = new DOMParser().parseFromString(html, "text/html");
   document.head.replaceChildren(...parsed.head.childNodes);
   document.body.replaceChildren(...parsed.body.childNodes);
   document.body.setAttribute("data-app-root", "");
   bootstrap(document, api);
+  return api;
+}
+
+
+async function loadPage(api = new FakeApi()) {
+  await mountPage(api);
   await vi.waitFor(() => {
     expect(document.querySelector(".account-email")?.textContent).toBe("user@example.com");
   });
@@ -261,3 +267,87 @@ test("closing the mail dialog invalidates a deferred verification code", async (
 
   expect(document.querySelector("#app-status").textContent).not.toContain("999999");
 });
+
+
+test.each([
+  { startupAuth: { authenticated: false }, label: "signed-out" },
+  {
+    startupAuth: { authenticated: true, csrfToken: "stale-startup-csrf" },
+    label: "signed-in",
+  },
+])("a late $label startup check cannot override a successful login", async ({ startupAuth }) => {
+  const api = new FakeApi();
+  let resolveStartup;
+  api.get.mockImplementation((path) => {
+    if (path === "/api/check-auth") {
+      return new Promise((resolve) => { resolveStartup = resolve; });
+    }
+    if (path === "/api/accounts") {
+      return Promise.resolve([]);
+    }
+    throw new Error(`unexpected GET ${path}`);
+  });
+  api.post.mockImplementation((path) => {
+    if (path === "/api/login") {
+      return Promise.resolve({ authenticated: true, csrfToken: "fresh-login-csrf" });
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+  await mountPage(api);
+  document.querySelector("#login-password").value = "correct password";
+
+  document.querySelector("#login-form").dispatchEvent(new Event("submit", {
+    bubbles: true,
+    cancelable: true,
+  }));
+  await vi.waitFor(() => {
+    expect(api.setCsrfToken).toHaveBeenCalledWith("fresh-login-csrf");
+    expect(document.querySelector("#dashboard").hidden).toBe(false);
+  });
+
+  resolveStartup(startupAuth);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(document.querySelector("#dashboard").hidden).toBe(false);
+  expect(api.setCsrfToken).not.toHaveBeenCalledWith("stale-startup-csrf");
+  expect(api.setCsrfToken).toHaveBeenLastCalledWith("fresh-login-csrf");
+});
+
+
+test.each(["success", "failure"])(
+  "login waits for a pending logout after logout %s",
+  async (outcome) => {
+    const api = await loadPage();
+    let settleLogout;
+    const logout = new Promise((resolve, reject) => {
+      settleLogout = outcome === "success" ? resolve : reject;
+    });
+    api.post.mockImplementation((path) => {
+      if (path === "/api/logout") {
+        return logout;
+      }
+      if (path === "/api/login") {
+        return Promise.resolve({ authenticated: true, csrfToken: "new-session-csrf" });
+      }
+      throw new Error(`unexpected POST ${path}`);
+    });
+
+    document.querySelector("#logout-button").click();
+    expect(document.querySelector("#dashboard").hidden).toBe(true);
+    document.querySelector("#login-password").value = "correct password";
+    document.querySelector("#login-form").dispatchEvent(new Event("submit", {
+      bubbles: true,
+      cancelable: true,
+    }));
+    await Promise.resolve();
+
+    expect(api.post.mock.calls.map(([path]) => path)).toEqual(["/api/logout"]);
+
+    settleLogout(outcome === "success" ? { authenticated: false } : new Error("logout failed"));
+    await vi.waitFor(() => {
+      expect(api.post).toHaveBeenCalledWith("/api/login", { password: "correct password" });
+      expect(api.setCsrfToken).toHaveBeenCalledWith("new-session-csrf");
+    });
+  },
+);
