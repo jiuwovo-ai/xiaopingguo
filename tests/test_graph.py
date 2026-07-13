@@ -48,6 +48,49 @@ def test_refresh_falls_back_to_the_existing_refresh_token(requests_mock):
     )
 
 
+@pytest.mark.parametrize("access_token", ["", "   ", "\t\r\n", None, 42])
+def test_refresh_rejects_access_tokens_that_are_not_nonempty_strings(
+    requests_mock, access_token
+):
+    requests_mock.post(graph.TOKEN_URL, json={"access_token": access_token})
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient().refresh("client-id", "refresh-old")
+
+
+@pytest.mark.parametrize("new_refresh_token", [None, 42, "", "   ", "\t\r\n"])
+def test_refresh_falls_back_to_a_stripped_existing_token(
+    requests_mock, new_refresh_token
+):
+    requests_mock.post(
+        graph.TOKEN_URL,
+        json={
+            "access_token": " access-new ",
+            "refresh_token": new_refresh_token,
+        },
+    )
+
+    assert graph.GraphClient().refresh("client-id", " refresh-old ") == (
+        "access-new",
+        "refresh-old",
+    )
+
+
+def test_refresh_strips_a_nonempty_rotated_refresh_token(requests_mock):
+    requests_mock.post(
+        graph.TOKEN_URL,
+        json={
+            "access_token": " access-new ",
+            "refresh_token": " refresh-new ",
+        },
+    )
+
+    assert graph.GraphClient().refresh("client-id", " refresh-old ") == (
+        "access-new",
+        "refresh-new",
+    )
+
+
 @pytest.mark.parametrize(
     ("client_id", "refresh_token"),
     [
@@ -366,3 +409,85 @@ def test_list_messages_maps_network_timeout_without_leaking_authorization(
     )
     assert access_secret not in rendered
     assert "network-secret" not in rendered
+
+
+def test_list_messages_stops_on_an_empty_page_even_with_a_next_link(requests_mock):
+    initial_url = f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages"
+    requests_mock.get(
+        initial_url,
+        json={
+            "value": [],
+            "@odata.nextLink": f"{initial_url}?$skiptoken=unused",
+        },
+    )
+
+    assert graph.GraphClient().list_messages("access-secret", "inbox", 10) == []
+    assert requests_mock.call_count == 1
+
+
+def test_list_messages_rejects_a_self_loop_without_requesting_it_again(requests_mock):
+    initial_url = f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages"
+    requests_mock.get(
+        initial_url,
+        json={"value": [{"id": "first"}], "@odata.nextLink": initial_url},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient().list_messages("access-secret", "inbox", 10)
+
+    assert requests_mock.call_count == 1
+
+
+def test_list_messages_rejects_a_two_url_loop_without_leaking_the_query(
+    requests_mock,
+):
+    access_secret = "access-secret"
+    query_secret = "opaque-query-secret"
+    initial_url = f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages"
+    first_link = f"{initial_url}?$skiptoken={query_secret}-one"
+    second_link = f"{initial_url}?$skiptoken={query_secret}-two"
+    requests_mock.get(
+        initial_url,
+        json={"value": [{"id": "initial"}], "@odata.nextLink": first_link},
+    )
+    requests_mock.get(
+        first_link,
+        json={"value": [{"id": "first"}], "@odata.nextLink": second_link},
+    )
+    requests_mock.get(
+        second_link,
+        json={"value": [{"id": "second"}], "@odata.nextLink": first_link},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError) as captured:
+        graph.GraphClient().list_messages(access_secret, "inbox", 10)
+
+    rendered = "".join(
+        traceback.format_exception(
+            type(captured.value), captured.value, captured.value.__traceback__
+        )
+    )
+    assert requests_mock.call_count == 3
+    assert query_secret not in str(captured.value)
+    assert query_secret not in repr(captured.value)
+    assert query_secret not in rendered
+    assert access_secret not in rendered
+
+
+def test_list_messages_allows_one_message_per_page_up_to_the_limit(requests_mock):
+    initial_url = f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages"
+    for index in range(100):
+        request_url = (
+            initial_url if index == 0 else f"{initial_url}?$skiptoken=page-{index}"
+        )
+        payload = {"value": [{"id": f"message-{index}"}]}
+        if index < 99:
+            payload["@odata.nextLink"] = f"{initial_url}?$skiptoken=page-{index + 1}"
+        requests_mock.get(request_url, json=payload)
+
+    result = graph.GraphClient().list_messages("access-secret", "inbox", 100)
+
+    assert [message["id"] for message in result] == [
+        f"message-{index}" for index in range(100)
+    ]
+    assert requests_mock.call_count == 100

@@ -82,8 +82,8 @@ class GraphClient:
         self.timeout = timeout
 
     def refresh(self, client_id, refresh_token):
-        self._require_secret(client_id, "client_id")
-        self._require_secret(refresh_token, "refresh_token")
+        client_id = self._require_secret(client_id, "client_id")
+        refresh_token = self._require_secret(refresh_token, "refresh_token")
         try:
             response = self.session.post(
                 TOKEN_URL,
@@ -102,17 +102,20 @@ class GraphClient:
         _raise_for_upstream_status(response)
         payload = _json_mapping(response)
         access_token = payload.get("access_token")
-        if not isinstance(access_token, str) or not access_token:
+        if not isinstance(access_token, str) or not access_token.strip():
             raise UpstreamProtocolError(
                 "Microsoft Graph omitted the access token"
             ) from None
+        access_token = access_token.strip()
         new_refresh_token = payload.get("refresh_token")
-        if not isinstance(new_refresh_token, str) or not new_refresh_token:
+        if not isinstance(new_refresh_token, str) or not new_refresh_token.strip():
             new_refresh_token = refresh_token
+        else:
+            new_refresh_token = new_refresh_token.strip()
         return access_token, new_refresh_token
 
     def list_messages(self, access_token, folder, limit):
-        self._require_secret(access_token, "access_token")
+        access_token = self._require_secret(access_token, "access_token")
         if folder not in {"inbox", "junkemail"}:
             raise ValueError("folder must be inbox or junkemail")
         if (
@@ -129,7 +132,10 @@ class GraphClient:
             "$select": "id,subject,from,receivedDateTime,body,bodyPreview",
         }
         messages = []
-        while True:
+        seen_urls = {url}
+        page_count = 0
+        while page_count < limit:
+            page_count += 1
             try:
                 response = self.session.get(
                     url,
@@ -148,22 +154,35 @@ class GraphClient:
                 raise UpstreamProtocolError(
                     "Microsoft Graph returned an invalid message page"
                 ) from None
+            if not page_messages:
+                return messages
 
+            previous_count = len(messages)
             remaining = limit - len(messages)
             messages.extend(page_messages[:remaining])
             if len(messages) >= limit:
+                return messages
+            if len(messages) == previous_count:
                 return messages
 
             next_link = payload.get("@odata.nextLink")
             if next_link is None:
                 return messages
-            url = _trusted_next_link(next_link)
+            trusted_next_link = _trusted_next_link(next_link)
+            if trusted_next_link in seen_urls:
+                raise UpstreamProtocolError(
+                    "Microsoft Graph returned a repeated next link"
+                ) from None
+            seen_urls.add(trusted_next_link)
+            url = trusted_next_link
             params = None
+        return messages
 
     @staticmethod
     def _require_secret(value, field_name):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{field_name} must be a non-empty string")
+        return value.strip()
 
 
 def _trusted_next_link(value):
