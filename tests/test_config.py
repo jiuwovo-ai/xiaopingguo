@@ -1,0 +1,85 @@
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from mail_manager.config import Settings
+
+
+VALID_MAPPING = {
+    "DATABASE_URL": "postgresql://mail:secret@db.example.test/mail_manager",
+    "ACCESS_PASSWORD": "correct-horse-battery-staple",
+    "SESSION_SECRET": "s" * 32,
+    "CREDENTIALS_ENCRYPTION_KEY": "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=",
+    "PUBLIC_ORIGIN": "https://mail.example.test",
+}
+
+
+@pytest.mark.parametrize("missing_key", tuple(VALID_MAPPING))
+def test_from_mapping_requires_each_runtime_setting(missing_key):
+    mapping = VALID_MAPPING.copy()
+    del mapping[missing_key]
+
+    with pytest.raises(ValueError, match=missing_key):
+        Settings.from_mapping(mapping)
+
+
+def test_settings_use_secure_bounded_defaults():
+    settings = Settings.from_mapping(VALID_MAPPING)
+
+    assert settings.cookie_secure is True
+    assert settings.max_content_length == 2 * 1024 * 1024
+    assert settings.import_limit == 1000
+    assert settings.bound_check_limit == 20
+    assert settings.mail_limit == 100
+    assert settings.trust_proxy is False
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("DATABASE_URL", "sqlite:///mail.db"),
+        ("ACCESS_PASSWORD", "a" * 15),
+        ("SESSION_SECRET", "s" * 31),
+        ("CREDENTIALS_ENCRYPTION_KEY", "not-a-fernet-key"),
+    ],
+)
+def test_settings_reject_invalid_security_values(key, value):
+    mapping = {**VALID_MAPPING, key: value}
+
+    with pytest.raises(ValueError, match=key):
+        Settings.from_mapping(mapping)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "ftp://mail.example.test",
+        "https://mail.example.test/",
+        "https://mail.example.test/login",
+        "https://mail.example.test?mode=admin",
+        "https://mail.example.test#login",
+        "https://one.example.test,https://two.example.test",
+    ],
+)
+def test_settings_reject_non_origin_public_urls(origin):
+    mapping = {**VALID_MAPPING, "PUBLIC_ORIGIN": origin}
+
+    with pytest.raises(ValueError, match="PUBLIC_ORIGIN"):
+        Settings.from_mapping(mapping)
+
+
+def test_from_environ_reads_runtime_settings(monkeypatch):
+    for key, value in VALID_MAPPING.items():
+        monkeypatch.setenv(key, value)
+
+    settings = Settings.from_environ()
+
+    assert settings.DATABASE_URL == VALID_MAPPING["DATABASE_URL"]
+    assert settings.PUBLIC_ORIGIN == VALID_MAPPING["PUBLIC_ORIGIN"]
+
+
+def test_settings_are_immutable():
+    settings = Settings.from_mapping(VALID_MAPPING)
+
+    with pytest.raises(FrozenInstanceError):
+        settings.ACCESS_PASSWORD = "a-different-password"
