@@ -1,4 +1,5 @@
 from pathlib import Path
+import tomllib
 
 
 def _read(path: str) -> str:
@@ -13,6 +14,17 @@ def test_license_is_complete_gpl_v3_only_text():
     assert "17. Interpretation of Sections 15 and 16." in license_text
     assert "END OF TERMS AND CONDITIONS" in license_text
     assert len(license_text) > 30_000
+
+
+def test_package_metadata_uses_pep_639_without_legacy_license_classifier():
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+
+    assert project["readme"] == "README.md"
+    assert project["license"] == "GPL-3.0-only"
+    assert all(
+        not classifier.startswith("License ::")
+        for classifier in project["classifiers"]
+    )
 
 
 def test_readme_documents_safe_install_operations_and_architecture():
