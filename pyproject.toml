@@ -36,6 +36,7 @@ dev = [
     "ruff",
     "pip-audit",
     "pip-tools",
+    "PyYAML>=6,<7",
 ]
 
 [tool.pytest.ini_options]

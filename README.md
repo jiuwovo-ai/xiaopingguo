@@ -111,10 +111,17 @@ npm audit --audit-level=high
 ## 生产部署
 
 1. 创建无登录权限的 `mail-manager` 系统用户，将仓库部署到 `/opt/mail-manager`，并由该用户读取代码与虚拟环境。
-2. 将 `deploy/mail-manager.env.example` 安装到 `/etc/mail-manager/mail-manager.env`，所有者设为 `root:mail-manager`，权限设为 `0640`，再填写真实值。
+2. 将 `deploy/mail-manager.env.example` 安装到 `/etc/mail-manager/mail-manager.env`，所有者设为 `root:root`，权限设为 `0600`，再填写真实值。
 3. 安装 `deploy/mail-manager.service` 到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 和 `systemctl enable --now mail-manager`。
 4. 将 `deploy/Caddyfile` 纳入 Caddy 配置，设置 `MAIL_MANAGER_DOMAIN`，验证配置后重载 Caddy。
 5. 通过 `systemctl status mail-manager`、`journalctl -u mail-manager` 和 HTTPS 健康访问确认服务状态。
+
+环境文件应由 root 独占读取。创建目标目录后使用以下命令安装样例，再通过 root 权限填写真实值：
+
+```bash
+install -d -o root -g root -m 700 /etc/mail-manager
+install -o root -g root -m 600 deploy/mail-manager.env.example /etc/mail-manager/mail-manager.env
+```
 
 systemd 样例在每次启动前执行 `init-db`，以专用用户运行 Gunicorn，并设置文件系统、设备、能力集与资源限制。若安装路径不同，请同步修改 unit 中的绝对路径。
 
