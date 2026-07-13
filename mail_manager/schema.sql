@@ -43,3 +43,6 @@ CREATE TABLE IF NOT EXISTS login_failures (
 CREATE INDEX IF NOT EXISTS login_failures_locked_until_idx
     ON login_failures (locked_until)
     WHERE locked_until IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS login_failures_updated_at_idx
+    ON login_failures (updated_at);

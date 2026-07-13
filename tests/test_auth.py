@@ -1,10 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import hashlib
+from threading import Event
 
 import pytest
 
 from mail_manager import create_app
 from mail_manager.auth import (
+    LoginOutcome,
     PostgresAuthRepository,
     constant_time_compare,
     derive_csrf_token,
@@ -257,9 +260,35 @@ def test_trusted_proxy_uses_single_forwarded_hop_for_client_key():
         app.test_client(),
         "wrong-password",
         headers={"X-Forwarded-For": "198.51.100.9"},
+        environ_base={"REMOTE_ADDR": "127.0.0.1"},
     )
 
     assert repository.failures == {"198.51.100.9": 1}
+
+
+def test_untrusted_peer_cannot_use_forwarded_headers_when_proxy_mode_is_enabled():
+    repository = FakeAuthRepository()
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": repository,
+            "AUTH_CLOCK": MutableClock(NOW),
+            "TRUST_PROXY": True,
+        },
+        settings=Settings.from_mapping(VALID_MAPPING),
+    )
+
+    _login(
+        app.test_client(),
+        "wrong-password",
+        headers={
+            "X-Forwarded-For": "198.51.100.9",
+            "X-Forwarded-Proto": "https",
+        },
+        environ_base={"REMOTE_ADDR": "203.0.113.10"},
+    )
+
+    assert repository.failures == {"203.0.113.10": 1}
 
 
 def test_postgres_repository_uses_parameterized_session_queries():
@@ -267,42 +296,169 @@ def test_postgres_repository_uses_parameterized_session_queries():
     connection = RecordingConnection(rows=[("csrf-hash", expires_at)])
     repository = PostgresAuthRepository(connection)
 
-    repository.create_session("session-hash", "csrf-hash", expires_at)
     session = repository.find_session("session-hash", NOW)
     repository.delete_session("session-hash")
-    repository.clear_failures("client-key")
 
     assert session.csrf_hash == "csrf-hash"
-    assert connection.commits == 4
+    assert connection.commits == 2
     for statement, parameters in connection.executed:
         assert "%s" in statement
         assert parameters is not None
         assert "session-hash" not in statement
         assert "csrf-hash" not in statement
-        assert "client-key" not in statement
 
 
-def test_postgres_failure_upsert_is_atomic_and_parameterized():
+def test_postgres_failed_login_is_one_locked_transaction_with_indexed_ttl_cleanup():
     locked_until = NOW + timedelta(minutes=15)
-    connection = RecordingConnection(rows=[(5, locked_until)])
+    connection = RecordingConnection(rows=[None, (5, locked_until)])
     repository = PostgresAuthRepository(connection)
 
-    returned_lock = repository.record_failure("client-key", NOW)
+    decision = repository.attempt_login(
+        "client-key",
+        NOW,
+        False,
+        "session-hash",
+        "csrf-hash",
+        NOW + timedelta(hours=8),
+    )
 
-    statement, parameters = connection.executed[0]
-    normalized = " ".join(statement.lower().split())
-    assert "insert into login_failures" in normalized
-    assert "on conflict (client_key) do update" in normalized
-    assert "returning failure_count, locked_until" in normalized
-    assert parameters == ("client-key", NOW)
-    assert "client-key" not in statement
-    assert returned_lock == locked_until
+    statements = [" ".join(sql.lower().split()) for sql, _ in connection.executed]
+    assert "select pg_advisory_xact_lock(hashtextextended(%s, 0))" in statements[0]
+    assert "delete from login_failures where updated_at < %s" in statements[1]
+    assert "locked_until is null or locked_until <= %s" in statements[1]
+    assert "select locked_until from login_failures" in statements[2]
+    assert "insert into login_failures" in statements[3]
+    assert "on conflict (client_key) do update" in statements[3]
+    assert "returning failure_count, locked_until" in statements[3]
+    assert connection.executed[0][1] == ("client-key",)
+    assert connection.executed[1][1] == (NOW - timedelta(minutes=15), NOW)
+    assert connection.executed[2][1] == ("client-key", NOW)
+    assert connection.executed[3][1] == ("client-key", NOW)
+    assert decision.outcome is LoginOutcome.LOCKED
+    assert decision.locked_until == locked_until
     assert connection.commits == 1
+
+
+def test_postgres_success_clears_failures_and_creates_session_in_same_transaction():
+    expires_at = NOW + timedelta(hours=8)
+    connection = RecordingConnection(rows=[None])
+    repository = PostgresAuthRepository(connection)
+
+    decision = repository.attempt_login(
+        "client-key",
+        NOW,
+        True,
+        "session-hash",
+        "csrf-hash",
+        expires_at,
+    )
+
+    statements = [" ".join(sql.lower().split()) for sql, _ in connection.executed]
+    assert "select pg_advisory_xact_lock(hashtextextended(%s, 0))" in statements[0]
+    assert "delete from login_failures where client_key = %s" in statements[3]
+    assert "insert into auth_sessions" in statements[4]
+    assert connection.executed[4][1] == ("session-hash", "csrf-hash", expires_at)
+    assert decision.outcome is LoginOutcome.AUTHENTICATED
+    assert connection.commits == 1
+
+
+def _attempt(repository, client_key, now, password_valid, marker):
+    return repository.attempt_login(
+        client_key,
+        now,
+        password_valid,
+        f"session-{marker}",
+        f"csrf-{marker}",
+        now + timedelta(hours=8),
+    )
+
+
+def test_fake_repository_serializes_concurrent_fifth_failure_decisions():
+    repository = FakeAuthRepository()
+    for marker in range(4):
+        assert (
+            _attempt(repository, "client-key", NOW, False, marker).outcome
+            is LoginOutcome.INVALID
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        decisions = list(
+            executor.map(
+                lambda marker: _attempt(
+                    repository, "client-key", NOW, False, marker
+                ),
+                (4, 5),
+            )
+        )
+
+    assert [decision.outcome for decision in decisions] == [
+        LoginOutcome.LOCKED,
+        LoginOutcome.LOCKED,
+    ]
+    assert repository.failures == {"client-key": 5}
+
+
+def test_concurrent_success_does_not_clear_a_newly_established_lock():
+    repository = FakeAuthRepository()
+    for marker in range(4):
+        _attempt(repository, "client-key", NOW, False, marker)
+
+    lock_established = Event()
+    release_failure = Event()
+
+    def hold_first_locked_decision(_client_key, decision):
+        repository.decision_hook = None
+        assert decision.outcome is LoginOutcome.LOCKED
+        lock_established.set()
+        assert release_failure.wait(timeout=5)
+
+    repository.decision_hook = hold_first_locked_decision
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        failed = executor.submit(
+            _attempt, repository, "client-key", NOW, False, "failed"
+        )
+        assert lock_established.wait(timeout=5)
+        success_started = Event()
+
+        def attempt_success():
+            success_started.set()
+            return _attempt(repository, "client-key", NOW, True, "success")
+
+        successful = executor.submit(attempt_success)
+        assert success_started.wait(timeout=5)
+        release_failure.set()
+        decisions = (failed.result(timeout=5), successful.result(timeout=5))
+
+    assert [decision.outcome for decision in decisions] == [
+        LoginOutcome.LOCKED,
+        LoginOutcome.LOCKED,
+    ]
+    assert repository.failures == {"client-key": 5}
+    assert repository.sessions == {}
+
+
+def test_attempt_login_prunes_expired_failures_for_other_client_keys():
+    repository = FakeAuthRepository()
+    old = NOW - timedelta(minutes=16)
+    _attempt(repository, "expired-client", old, False, "old")
+
+    decision = _attempt(repository, "current-client", NOW, False, "current")
+
+    assert decision.outcome is LoginOutcome.INVALID
+    assert repository.failures == {"current-client": 1}
 
 
 def test_authentication_exceptions_return_redacted_json():
     class FailingRepository(FakeAuthRepository):
-        def find_lock(self, client_key, now):
+        def attempt_login(
+            self,
+            client_key,
+            now,
+            password_valid,
+            session_hash,
+            csrf_hash,
+            expires_at,
+        ):
             raise RuntimeError("database-secret-marker")
 
     app = create_app(

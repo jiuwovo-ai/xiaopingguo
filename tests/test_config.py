@@ -1,5 +1,6 @@
 import traceback
 from dataclasses import FrozenInstanceError
+from ipaddress import ip_network
 
 import pytest
 
@@ -33,6 +34,36 @@ def test_settings_use_secure_bounded_defaults():
     assert settings.bound_check_limit == 20
     assert settings.mail_limit == 100
     assert settings.trust_proxy is False
+    assert settings.TRUSTED_PROXY_CIDRS == (
+        ip_network("127.0.0.1/32"),
+        ip_network("::1/128"),
+    )
+
+
+def test_settings_parse_trusted_proxy_cidrs():
+    settings = Settings.from_mapping(
+        {
+            **VALID_MAPPING,
+            "TRUSTED_PROXY_CIDRS": "10.0.0.0/8, 2001:db8::/32",
+        }
+    )
+
+    assert settings.TRUSTED_PROXY_CIDRS == (
+        ip_network("10.0.0.0/8"),
+        ip_network("2001:db8::/32"),
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "not-a-network", "127.0.0.1/8", "127.0.0.1/32,,::1/128"],
+)
+def test_settings_reject_invalid_trusted_proxy_cidrs_without_echoing(value):
+    with pytest.raises(ValueError, match="TRUSTED_PROXY_CIDRS") as error:
+        Settings.from_mapping({**VALID_MAPPING, "TRUSTED_PROXY_CIDRS": value})
+
+    if value:
+        assert value not in str(error.value)
 
 
 @pytest.mark.parametrize(

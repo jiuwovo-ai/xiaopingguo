@@ -1,6 +1,7 @@
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from ipaddress import IPv4Network, IPv6Network, ip_network
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
@@ -12,6 +13,10 @@ _REQUIRED_SETTINGS = (
     "SESSION_SECRET",
     "CREDENTIALS_ENCRYPTION_KEY",
     "PUBLIC_ORIGIN",
+)
+_DEFAULT_TRUSTED_PROXY_CIDRS = (
+    ip_network("127.0.0.1/32"),
+    ip_network("::1/128"),
 )
 
 
@@ -28,6 +33,9 @@ class Settings:
     bound_check_limit: int = 20
     mail_limit: int = 100
     trust_proxy: bool = False
+    TRUSTED_PROXY_CIDRS: tuple[IPv4Network | IPv6Network, ...] = (
+        _DEFAULT_TRUSTED_PROXY_CIDRS
+    )
 
     def __post_init__(self) -> None:
         for name in _REQUIRED_SETTINGS:
@@ -76,6 +84,7 @@ class Settings:
             ),
             mail_limit=_read_positive_int(mapping, "mail_limit", "MAIL_LIMIT", 100),
             trust_proxy=_read_bool(mapping, "trust_proxy", "TRUST_PROXY", False),
+            TRUSTED_PROXY_CIDRS=_read_trusted_proxy_cidrs(mapping),
         )
 
     @classmethod
@@ -167,3 +176,41 @@ def _read_positive_int(
     if parsed <= 0:
         raise ValueError(f"{environment_name} must be a positive integer")
     return parsed
+
+
+def _read_trusted_proxy_cidrs(
+    mapping: Mapping[str, object],
+) -> tuple[IPv4Network | IPv6Network, ...]:
+    value = _mapping_value(
+        mapping,
+        "trusted_proxy_cidrs",
+        "TRUSTED_PROXY_CIDRS",
+        _DEFAULT_TRUSTED_PROXY_CIDRS,
+    )
+    if isinstance(value, str):
+        entries = value.split(",")
+    else:
+        try:
+            entries = tuple(value)
+        except TypeError:
+            raise ValueError(
+                "TRUSTED_PROXY_CIDRS must contain valid IP networks"
+            ) from None
+
+    if not entries:
+        raise ValueError("TRUSTED_PROXY_CIDRS must contain valid IP networks")
+
+    networks = []
+    try:
+        for entry in entries:
+            if isinstance(entry, (IPv4Network, IPv6Network)):
+                networks.append(entry)
+                continue
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError
+            networks.append(ip_network(entry.strip()))
+    except ValueError:
+        raise ValueError(
+            "TRUSTED_PROXY_CIDRS must contain valid IP networks"
+        ) from None
+    return tuple(networks)

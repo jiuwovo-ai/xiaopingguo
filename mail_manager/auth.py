@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 import hashlib
 import hmac
 import math
@@ -28,20 +29,32 @@ class AuthSession:
     expires_at: datetime
 
 
+class LoginOutcome(Enum):
+    AUTHENTICATED = "authenticated"
+    INVALID = "invalid"
+    LOCKED = "locked"
+
+
+@dataclass(frozen=True)
+class LoginDecision:
+    outcome: LoginOutcome
+    locked_until: datetime | None = None
+
+
 class AuthRepository(Protocol):
-    def create_session(
-        self, session_hash: str, csrf_hash: str, expires_at: datetime
-    ) -> None: ...
+    def attempt_login(
+        self,
+        client_key: str,
+        now: datetime,
+        password_valid: bool,
+        session_hash: str,
+        csrf_hash: str,
+        expires_at: datetime,
+    ) -> LoginDecision: ...
 
     def find_session(self, session_hash: str, now: datetime) -> AuthSession | None: ...
 
     def delete_session(self, session_hash: str) -> None: ...
-
-    def find_lock(self, client_key: str, now: datetime) -> datetime | None: ...
-
-    def record_failure(self, client_key: str, now: datetime) -> datetime | None: ...
-
-    def clear_failures(self, client_key: str) -> None: ...
 
 
 class PostgresAuthRepository:
@@ -52,10 +65,83 @@ class PostgresAuthRepository:
         source = self._connection_source
         return source() if callable(source) else source
 
-    def create_session(
-        self, session_hash: str, csrf_hash: str, expires_at: datetime
-    ) -> None:
+    def attempt_login(
+        self,
+        client_key: str,
+        now: datetime,
+        password_valid: bool,
+        session_hash: str,
+        csrf_hash: str,
+        expires_at: datetime,
+    ) -> LoginDecision:
         with db.transaction(self._connection()) as connection:
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (client_key,),
+            )
+            connection.execute(
+                """
+                DELETE FROM login_failures
+                WHERE updated_at < %s
+                  AND (locked_until IS NULL OR locked_until <= %s)
+                """,
+                (now - LOCK_DURATION, now),
+            )
+            locked_row = connection.execute(
+                """
+                SELECT locked_until
+                FROM login_failures
+                WHERE client_key = %s AND locked_until > %s
+                """,
+                (client_key, now),
+            ).fetchone()
+            if locked_row is not None:
+                return LoginDecision(LoginOutcome.LOCKED, locked_row[0])
+
+            if not password_valid:
+                row = connection.execute(
+                    """
+                    INSERT INTO login_failures (
+                        client_key, failure_count, locked_until, updated_at
+                    )
+                    VALUES (%s, 1, NULL, %s)
+                    ON CONFLICT (client_key) DO UPDATE SET
+                        failure_count = CASE
+                            WHEN login_failures.locked_until IS NOT NULL
+                                 AND login_failures.locked_until
+                                     <= EXCLUDED.updated_at
+                            THEN 1
+                            ELSE login_failures.failure_count + 1
+                        END,
+                        locked_until = CASE
+                            WHEN (
+                                CASE
+                                    WHEN login_failures.locked_until IS NOT NULL
+                                         AND login_failures.locked_until
+                                             <= EXCLUDED.updated_at
+                                    THEN 1
+                                    ELSE login_failures.failure_count + 1
+                                END
+                            ) >= 5
+                            THEN EXCLUDED.updated_at + INTERVAL '15 minutes'
+                            ELSE NULL
+                        END,
+                        updated_at = EXCLUDED.updated_at
+                    RETURNING failure_count, locked_until
+                    """,
+                    (client_key, now),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("failed to record login attempt")
+                failure_count, locked_until = row
+                if failure_count >= MAX_FAILURES:
+                    return LoginDecision(LoginOutcome.LOCKED, locked_until)
+                return LoginDecision(LoginOutcome.INVALID)
+
+            connection.execute(
+                "DELETE FROM login_failures WHERE client_key = %s",
+                (client_key,),
+            )
             connection.execute(
                 """
                 INSERT INTO auth_sessions (session_hash, csrf_hash, expires_at)
@@ -63,6 +149,7 @@ class PostgresAuthRepository:
                 """,
                 (session_hash, csrf_hash, expires_at),
             )
+            return LoginDecision(LoginOutcome.AUTHENTICATED)
 
     def find_session(self, session_hash: str, now: datetime) -> AuthSession | None:
         with db.transaction(self._connection()) as connection:
@@ -95,66 +182,6 @@ class PostgresAuthRepository:
                 "DELETE FROM auth_sessions WHERE session_hash = %s",
                 (session_hash,),
             )
-
-    def find_lock(self, client_key: str, now: datetime) -> datetime | None:
-        with db.transaction(self._connection()) as connection:
-            row = connection.execute(
-                """
-                SELECT locked_until
-                FROM login_failures
-                WHERE client_key = %s AND locked_until > %s
-                """,
-                (client_key, now),
-            ).fetchone()
-        return None if row is None else row[0]
-
-    def record_failure(self, client_key: str, now: datetime) -> datetime | None:
-        with db.transaction(self._connection()) as connection:
-            row = connection.execute(
-                """
-                INSERT INTO login_failures (
-                    client_key, failure_count, locked_until, updated_at
-                )
-                VALUES (%s, 1, NULL, %s)
-                ON CONFLICT (client_key) DO UPDATE SET
-                    failure_count = CASE
-                        WHEN login_failures.locked_until IS NOT NULL
-                             AND login_failures.locked_until <= EXCLUDED.updated_at
-                        THEN 1
-                        ELSE login_failures.failure_count + 1
-                    END,
-                    locked_until = CASE
-                        WHEN login_failures.locked_until > EXCLUDED.updated_at
-                        THEN login_failures.locked_until
-                        WHEN (
-                            CASE
-                                WHEN login_failures.locked_until IS NOT NULL
-                                     AND login_failures.locked_until
-                                         <= EXCLUDED.updated_at
-                                THEN 1
-                                ELSE login_failures.failure_count + 1
-                            END
-                        ) >= 5
-                        THEN EXCLUDED.updated_at + INTERVAL '15 minutes'
-                        ELSE NULL
-                    END,
-                    updated_at = EXCLUDED.updated_at
-                RETURNING failure_count, locked_until
-                """,
-                (client_key, now),
-            ).fetchone()
-        if row is None:
-            raise RuntimeError("failed to record login attempt")
-        failure_count, locked_until = row
-        return locked_until if failure_count >= MAX_FAILURES else None
-
-    def clear_failures(self, client_key: str) -> None:
-        with db.transaction(self._connection()) as connection:
-            connection.execute(
-                "DELETE FROM login_failures WHERE client_key = %s",
-                (client_key,),
-            )
-
 
 blueprint = Blueprint("auth", __name__)
 
@@ -236,34 +263,32 @@ def _load_session() -> AuthSession | None:
 def login():
     now = _now()
     client_key = _client_key()
-    locked_until = _repository().find_lock(client_key, now)
-    if locked_until is not None:
-        return _retry_response(locked_until, now)
-
     payload = request.get_json(silent=True)
     supplied_password = payload.get("password", "") if isinstance(payload, dict) else ""
     if not isinstance(supplied_password, str):
         supplied_password = ""
-
-    if not constant_time_compare(
+    password_valid = constant_time_compare(
         supplied_password, current_app.config["ACCESS_PASSWORD"]
-    ):
-        locked_until = _repository().record_failure(client_key, now)
-        if locked_until is not None:
-            return _retry_response(locked_until, now)
-        return jsonify(error="invalid credentials"), 401
-
-    _repository().clear_failures(client_key)
+    )
     raw_session = secrets.token_urlsafe(32)
     csrf_token = derive_csrf_token(
         current_app.config["SESSION_SECRET"], raw_session
     )
     expires_at = now + SESSION_LIFETIME
-    _repository().create_session(
+    decision = _repository().attempt_login(
+        client_key,
+        now,
+        password_valid,
         hash_token(raw_session),
         hash_token(csrf_token),
         expires_at,
     )
+    if decision.outcome is LoginOutcome.LOCKED:
+        if decision.locked_until is None:
+            raise RuntimeError("locked login decision requires an expiry")
+        return _retry_response(decision.locked_until, now)
+    if decision.outcome is LoginOutcome.INVALID:
+        return jsonify(error="invalid credentials"), 401
 
     response = jsonify(authenticated=True, csrfToken=csrf_token)
     response.set_cookie(

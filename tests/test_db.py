@@ -95,6 +95,10 @@ def test_schema_defines_idempotent_database_lifecycle():
     assert "client_key text primary key" in normalized
     assert "failure_count integer not null default 0" in normalized
     assert "check (failure_count >= 0)" in normalized
+    assert (
+        "create index if not exists login_failures_updated_at_idx "
+        "on login_failures (updated_at)"
+    ) in normalized
 
     creates = re.findall(r"create\s+(?:unique\s+)?(?:table|index)\s+", schema, re.I)
     idempotent_creates = re.findall(
