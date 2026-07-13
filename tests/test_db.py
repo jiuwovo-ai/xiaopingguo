@@ -65,14 +65,15 @@ def test_schema_defines_idempotent_database_lifecycle():
     assert "id bigserial primary key" in normalized
     assert "email text not null" in normalized
     assert "email_normalized text not null unique" in normalized
-    assert "password_ciphertext bytea not null" in normalized
+    assert "password_ciphertext text not null" in normalized
     assert "client_id text not null" in normalized
-    assert "refresh_token_ciphertext bytea" in normalized
+    assert "refresh_token_ciphertext text not null" in normalized
     assert "last_refresh_time timestamp with time zone" in normalized
     assert "bound boolean not null default false" in normalized
     assert "bound_at timestamp with time zone" in normalized
     assert "token_valid boolean not null default true" in normalized
     assert "session_hash text primary key" in normalized
+    assert "csrf_hash char(64) not null" in normalized
     assert "expires_at timestamp with time zone not null" in normalized
     assert "client_key text primary key" in normalized
     assert "failure_count integer not null default 0" in normalized

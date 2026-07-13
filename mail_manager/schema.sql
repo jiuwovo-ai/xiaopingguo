@@ -2,9 +2,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     id BIGSERIAL PRIMARY KEY,
     email TEXT NOT NULL,
     email_normalized TEXT NOT NULL UNIQUE,
-    password_ciphertext BYTEA NOT NULL,
+    password_ciphertext TEXT NOT NULL,
     client_id TEXT NOT NULL,
-    refresh_token_ciphertext BYTEA,
+    refresh_token_ciphertext TEXT NOT NULL,
     last_refresh_time TIMESTAMP WITH TIME ZONE,
     bound BOOLEAN NOT NULL DEFAULT FALSE,
     bound_at TIMESTAMP WITH TIME ZONE,
@@ -21,6 +21,7 @@ CREATE INDEX IF NOT EXISTS accounts_status_idx
 
 CREATE TABLE IF NOT EXISTS auth_sessions (
     session_hash TEXT PRIMARY KEY,
+    csrf_hash CHAR(64) NOT NULL,
     expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (length(trim(session_hash)) > 0),
