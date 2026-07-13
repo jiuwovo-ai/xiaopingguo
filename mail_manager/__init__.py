@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from flask import Flask
 
 from mail_manager.config import Settings
+from mail_manager import db
 
 
 __all__ = ["Settings", "create_app"]
@@ -34,5 +35,7 @@ def create_app(
 
     if test_config is not None:
         app.config.from_mapping(test_config)
+
+    db.init_app(app)
 
     return app
