@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=78"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xiaopingguo-mail-manager"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "Flask>=3.1,<4",
+    "psycopg[binary]>=3,<4",
+    "cryptography",
+    "requests",
+    "gunicorn",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "requests-mock",
+    "ruff",
+    "pip-audit",
+    "pip-tools",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools]
+packages = ["mail_manager"]
+
+[tool.ruff]
+target-version = "py312"
