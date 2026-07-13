@@ -37,6 +37,7 @@ dev = [
     "pip-audit",
     "pip-tools",
     "PyYAML>=6,<7",
+    "typing-extensions>=4.6,<5",
 ]
 
 [tool.pytest.ini_options]
