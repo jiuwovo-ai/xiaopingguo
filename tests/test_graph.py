@@ -9,12 +9,49 @@ import requests
 graph = import_module("mail_manager.graph")
 
 
+class ChunkedResponse:
+    def __init__(self, chunks, *, headers=None, status_code=200):
+        self.chunks = list(chunks)
+        self.headers = {} if headers is None else headers
+        self.status_code = status_code
+        self.chunk_size = None
+        self.chunks_yielded = 0
+        self.closed = False
+
+    def iter_content(self, chunk_size):
+        self.chunk_size = chunk_size
+        for chunk in self.chunks:
+            self.chunks_yielded += 1
+            yield chunk
+
+    def close(self):
+        self.closed = True
+
+
+class StaticSession:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append(("POST", url, kwargs))
+        return self.response
+
+    def get(self, url, **kwargs):
+        self.calls.append(("GET", url, kwargs))
+        return self.response
+
+
 def test_graph_client_exposes_fixed_microsoft_endpoints():
     assert graph.TOKEN_URL == (
         "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
     )
     assert graph.GRAPH_BASE == "https://graph.microsoft.com/v1.0"
-    assert graph.GraphClient().timeout == (5, 15)
+    assert graph.TOKEN_RESPONSE_MAX_BYTES == 64 * 1024
+    assert graph.GRAPH_RESPONSE_MAX_BYTES == 2 * 1024 * 1024
+
+    with pytest.raises(TypeError):
+        graph.GraphClient(timeout=None)
 
 
 def test_refresh_posts_only_the_fixed_consumer_oauth_form(requests_mock):
@@ -24,13 +61,12 @@ def test_refresh_posts_only_the_fixed_consumer_oauth_form(requests_mock):
         json={"access_token": "access-new", "refresh_token": "refresh-new"},
     )
 
-    result = graph.GraphClient(session=session, timeout=(1, 2)).refresh(
-        "client-id", "refresh-old"
-    )
+    result = graph.GraphClient(session=session).refresh("client-id", "refresh-old")
 
     assert result == ("access-new", "refresh-new")
     request = requests_mock.last_request
-    assert request.timeout == (1, 2)
+    assert request.timeout == (5, 15)
+    assert request.stream is True
     assert parse_qs(request.text) == {
         "client_id": ["client-id"],
         "grant_type": ["refresh_token"],
@@ -89,6 +125,69 @@ def test_refresh_strips_a_nonempty_rotated_refresh_token(requests_mock):
         "access-new",
         "refresh-new",
     )
+
+
+def test_refresh_stops_streaming_and_closes_when_chunks_exceed_the_limit():
+    response_secret = b"response-secret"
+    response = ChunkedResponse([b"x" * graph.TOKEN_RESPONSE_MAX_BYTES, response_secret])
+    session = StaticSession(response)
+
+    with pytest.raises(graph.UpstreamProtocolError) as captured:
+        graph.GraphClient(session=session).refresh("client-id", "refresh-secret")
+
+    assert response.chunk_size == 64 * 1024
+    assert response.chunks_yielded == 2
+    assert response.closed is True
+    assert response_secret.decode() not in str(captured.value)
+    assert session.calls[0][2]["timeout"] == (5, 15)
+    assert session.calls[0][2]["stream"] is True
+    assert session.calls[0][2]["allow_redirects"] is False
+
+
+def test_refresh_rejects_an_oversized_content_length_without_reading_body():
+    response = ChunkedResponse(
+        [b"response-secret"],
+        headers={"Content-Length": str(graph.TOKEN_RESPONSE_MAX_BYTES + 1)},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient(session=StaticSession(response)).refresh(
+            "client-id", "refresh-secret"
+        )
+
+    assert response.chunks_yielded == 0
+    assert response.closed is True
+
+
+def test_refresh_accepts_a_json_response_exactly_at_the_byte_limit():
+    prefix = b'{"access_token":"'
+    suffix = b'"}'
+    token_length = graph.TOKEN_RESPONSE_MAX_BYTES - len(prefix) - len(suffix)
+    body = prefix + (b"a" * token_length) + suffix
+    response = ChunkedResponse([body], headers={"Content-Length": str(len(body))})
+
+    access_token, refresh_token = graph.GraphClient(
+        session=StaticSession(response)
+    ).refresh("client-id", "refresh-old")
+
+    assert len(access_token) == token_length
+    assert refresh_token == "refresh-old"
+    assert response.closed is True
+
+
+def test_list_messages_rejects_a_graph_page_with_oversized_content_length():
+    response = ChunkedResponse(
+        [b"response-secret"],
+        headers={"Content-Length": str(graph.GRAPH_RESPONSE_MAX_BYTES + 1)},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient(session=StaticSession(response)).list_messages(
+            "access-secret", "inbox", 10
+        )
+
+    assert response.chunks_yielded == 0
+    assert response.closed is True
 
 
 @pytest.mark.parametrize(
@@ -240,13 +339,12 @@ def test_list_messages_uses_bounded_query_and_preserves_graph_dictionaries(
         json={"value": [message]},
     )
 
-    result = graph.GraphClient(timeout=(2, 4)).list_messages(
-        "access-secret", "inbox", 30
-    )
+    result = graph.GraphClient().list_messages("access-secret", "inbox", 30)
 
     assert result == [message]
     request = requests_mock.last_request
-    assert request.timeout == (2, 4)
+    assert request.timeout == (5, 15)
+    assert request.stream is True
     assert request.headers["Authorization"] == "Bearer access-secret"
     assert parse_qs(urlsplit(request.url).query) == {
         "$top": ["30"],
@@ -351,6 +449,12 @@ def test_list_messages_requires_a_list_value_on_every_page(requests_mock, value)
         "https://user:password@graph.microsoft.com/v1.0/me/messages",
         "https://graph.microsoft.com/beta/me/messages",
         "https://graph.microsoft.com/v1.0evil/me/messages",
+        "https://graph.microsoft.com/v1.0/../beta/messages",
+        "https://graph.microsoft.com/v1.0/%2e%2e/beta/messages",
+        "https://graph.microsoft.com/v1.0/%252e%252e/beta/messages",
+        "https://graph.microsoft.com/v1.0/me\\beta/messages",
+        "https://graph.microsoft.com/v1.0/me%5cbeta/messages",
+        "https://graph.microsoft.com/v1.0//me/messages",
         "https://graph.microsoft.com/v1.0/me/messages#fragment",
         42,
     ],
@@ -365,6 +469,19 @@ def test_list_messages_rejects_untrusted_next_links(requests_mock, next_link):
         graph.GraphClient().list_messages("access-secret", "inbox", 2)
 
     assert requests_mock.call_count == 1
+
+
+def test_list_messages_maps_invalid_grant_body_to_protocol_error(requests_mock):
+    requests_mock.get(
+        f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages",
+        status_code=400,
+        json={"error": "invalid_grant"},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError) as captured:
+        graph.GraphClient().list_messages("access-secret", "inbox", 10)
+
+    assert not isinstance(captured.value, graph.InvalidGrant)
 
 
 def test_list_messages_sanitizes_authorization_and_response_failures(requests_mock):
@@ -472,6 +589,27 @@ def test_list_messages_rejects_a_two_url_loop_without_leaking_the_query(
     assert query_secret not in repr(captured.value)
     assert query_secret not in rendered
     assert access_secret not in rendered
+
+
+def test_list_messages_detects_equivalent_urls_using_a_canonical_key(requests_mock):
+    initial_url = f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages"
+    first_link = f"{graph.GRAPH_BASE}/me/messages?$skiptoken=opaque"
+    equivalent_link = (
+        "https://GRAPH.microsoft.com:443/v1.0/%6de/messages?$skiptoken=opaque"
+    )
+    requests_mock.get(
+        initial_url,
+        json={"value": [{"id": "initial"}], "@odata.nextLink": first_link},
+    )
+    requests_mock.get(
+        first_link,
+        json={"value": [{"id": "first"}], "@odata.nextLink": equivalent_link},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient().list_messages("access-secret", "inbox", 10)
+
+    assert requests_mock.call_count == 2
 
 
 def test_list_messages_allows_one_message_per_page_up_to_the_limit(requests_mock):

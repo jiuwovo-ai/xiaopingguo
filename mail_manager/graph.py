@@ -1,5 +1,7 @@
 from collections.abc import Mapping
-from urllib.parse import urlsplit
+import json
+import posixpath
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import requests
 
@@ -10,6 +12,10 @@ TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 OAUTH_SCOPE = "offline_access openid profile Mail.Read"
 MAX_RETRY_AFTER_SECONDS = 3600
+TOKEN_RESPONSE_MAX_BYTES = 64 * 1024
+GRAPH_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+REQUEST_TIMEOUT = (5, 15)
+RESPONSE_CHUNK_SIZE = 64 * 1024
 
 
 class GraphClientError(MailManagerError):
@@ -46,9 +52,9 @@ def _retry_after_seconds(value):
     return min(int(significant_digits), MAX_RETRY_AFTER_SECONDS)
 
 
-def _json_mapping(response):
+def _json_mapping(body):
     try:
-        payload = response.json()
+        payload = json.loads(body)
     except (TypeError, ValueError):
         raise UpstreamProtocolError("Microsoft Graph returned invalid JSON") from None
     if not isinstance(payload, Mapping):
@@ -58,7 +64,51 @@ def _json_mapping(response):
     return payload
 
 
-def _raise_for_upstream_status(response):
+def _bounded_response_body(response, max_bytes):
+    try:
+        content_length = response.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                declared_length = int(content_length, 10)
+            except (TypeError, ValueError):
+                raise UpstreamProtocolError(
+                    "Microsoft Graph returned an invalid content length"
+                ) from None
+            if declared_length < 0:
+                raise UpstreamProtocolError(
+                    "Microsoft Graph returned an invalid content length"
+                ) from None
+            if declared_length > max_bytes:
+                raise UpstreamProtocolError(
+                    "Microsoft Graph response exceeded the size limit"
+                ) from None
+
+        chunks = []
+        total_bytes = 0
+        for chunk in response.iter_content(chunk_size=RESPONSE_CHUNK_SIZE):
+            if not chunk:
+                continue
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise UpstreamProtocolError(
+                    "Microsoft Graph returned an invalid response body"
+                ) from None
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise UpstreamProtocolError(
+                    "Microsoft Graph response exceeded the size limit"
+                ) from None
+            chunks.append(bytes(chunk))
+        return b"".join(chunks)
+    except requests.RequestException:
+        raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+
+def _raise_for_upstream_status(response, body, *, oauth):
     if response.status_code == 429:
         raise UpstreamRateLimited(
             _retry_after_seconds(response.headers.get("Retry-After"))
@@ -66,8 +116,8 @@ def _raise_for_upstream_status(response):
     if 500 <= response.status_code < 600:
         raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
     if 400 <= response.status_code < 500:
-        payload = _json_mapping(response)
-        if payload.get("error") == "invalid_grant":
+        payload = _json_mapping(body)
+        if oauth and payload.get("error") == "invalid_grant":
             raise InvalidGrant("Microsoft refresh token is invalid") from None
         raise UpstreamProtocolError("Microsoft Graph rejected the request") from None
     if not 200 <= response.status_code < 300:
@@ -76,10 +126,15 @@ def _raise_for_upstream_status(response):
         ) from None
 
 
+def _response_json(response, max_bytes, *, oauth):
+    body = _bounded_response_body(response, max_bytes)
+    _raise_for_upstream_status(response, body, oauth=oauth)
+    return _json_mapping(body)
+
+
 class GraphClient:
-    def __init__(self, session=None, timeout=(5, 15)):
+    def __init__(self, session=None):
         self.session = session if session is not None else requests.Session()
-        self.timeout = timeout
 
     def refresh(self, client_id, refresh_token):
         client_id = self._require_secret(client_id, "client_id")
@@ -93,14 +148,14 @@ class GraphClient:
                     "refresh_token": refresh_token,
                     "scope": OAUTH_SCOPE,
                 },
-                timeout=self.timeout,
+                timeout=REQUEST_TIMEOUT,
                 allow_redirects=False,
+                stream=True,
             )
         except requests.RequestException:
             raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
 
-        _raise_for_upstream_status(response)
-        payload = _json_mapping(response)
+        payload = _response_json(response, TOKEN_RESPONSE_MAX_BYTES, oauth=True)
         access_token = payload.get("access_token")
         if not isinstance(access_token, str) or not access_token.strip():
             raise UpstreamProtocolError(
@@ -132,7 +187,8 @@ class GraphClient:
             "$select": "id,subject,from,receivedDateTime,body,bodyPreview",
         }
         messages = []
-        seen_urls = {url}
+        _, initial_url_key = _trusted_next_link(url)
+        seen_urls = {initial_url_key}
         page_count = 0
         while page_count < limit:
             page_count += 1
@@ -141,14 +197,14 @@ class GraphClient:
                     url,
                     headers={"Authorization": f"Bearer {access_token}"},
                     params=params,
-                    timeout=self.timeout,
+                    timeout=REQUEST_TIMEOUT,
                     allow_redirects=False,
+                    stream=True,
                 )
             except requests.RequestException:
                 raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
 
-            _raise_for_upstream_status(response)
-            payload = _json_mapping(response)
+            payload = _response_json(response, GRAPH_RESPONSE_MAX_BYTES, oauth=False)
             page_messages = payload.get("value")
             if not isinstance(page_messages, list):
                 raise UpstreamProtocolError(
@@ -168,12 +224,12 @@ class GraphClient:
             next_link = payload.get("@odata.nextLink")
             if next_link is None:
                 return messages
-            trusted_next_link = _trusted_next_link(next_link)
-            if trusted_next_link in seen_urls:
+            trusted_next_link, next_link_key = _trusted_next_link(next_link)
+            if next_link_key in seen_urls:
                 raise UpstreamProtocolError(
                     "Microsoft Graph returned a repeated next link"
                 ) from None
-            seen_urls.add(trusted_next_link)
+            seen_urls.add(next_link_key)
             url = trusted_next_link
             params = None
         return messages
@@ -208,9 +264,44 @@ def _trusted_next_link(value):
         or parsed.username is not None
         or parsed.password is not None
         or parsed.fragment
-        or not parsed.path.startswith("/v1.0/")
     ):
         raise UpstreamProtocolError(
             "Microsoft Graph returned an unsafe next link"
         ) from None
-    return value
+
+    decoded_path = parsed.path
+    try:
+        for _ in range(2):
+            next_path = unquote(decoded_path, errors="strict")
+            if next_path == decoded_path:
+                break
+            decoded_path = next_path
+        else:
+            if unquote(decoded_path, errors="strict") != decoded_path:
+                raise UpstreamProtocolError(
+                    "Microsoft Graph returned an unsafe next link"
+                ) from None
+    except (UnicodeError, ValueError):
+        raise UpstreamProtocolError(
+            "Microsoft Graph returned an unsafe next link"
+        ) from None
+
+    path_segments = decoded_path.split("/")
+    if (
+        "\\" in decoded_path
+        or any(
+            ord(character) < 32 or ord(character) == 127 for character in decoded_path
+        )
+        or any(segment in {".", ".."} for segment in path_segments)
+        or posixpath.normpath(decoded_path) != decoded_path
+        or not decoded_path.startswith("/v1.0/")
+    ):
+        raise UpstreamProtocolError(
+            "Microsoft Graph returned an unsafe next link"
+        ) from None
+
+    canonical_path = quote(decoded_path, safe="/!$&'()*+,-.:;=@_~")
+    canonical_url = urlunsplit(
+        ("https", "graph.microsoft.com", canonical_path, parsed.query, "")
+    )
+    return value, canonical_url
