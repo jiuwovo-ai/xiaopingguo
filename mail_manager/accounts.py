@@ -87,13 +87,24 @@ class _DecryptingCredentialIterator:
 
 
 class PostgresAccountRepository:
-    def __init__(self, connection: object | Callable[[], object] | None = None):
+    def __init__(
+        self,
+        connection: object | Callable[[], object] | None = None,
+        export_connection_source: object | Callable[[], object] | None = None,
+    ):
         self._connection_source = connection
+        self._export_connection_source = export_connection_source
 
     def _connection(self):
         source = self._connection_source
         if source is None:
             return db.get_db()
+        return source() if callable(source) else source
+
+    def _export_connection(self):
+        source = self._export_connection_source
+        if source is None:
+            return db.connect_database(current_app.config["DATABASE_URL"])
         return source() if callable(source) else source
 
     def list_accounts(self) -> list[AccountMetadata]:
@@ -158,7 +169,9 @@ class PostgresAccountRepository:
     ) -> Iterator[EncryptedCredentials]:
         stack = ExitStack()
         try:
-            connection = stack.enter_context(db.transaction(self._connection()))
+            connection = self._export_connection()
+            stack.callback(connection.close)
+            connection = stack.enter_context(db.transaction(connection))
             cursor = stack.enter_context(connection.cursor(name="account_export"))
             cursor.execute(
                 """
@@ -486,6 +499,7 @@ def export_accounts():
         stream_with_context(generate_lines()),
         content_type="application/x-ndjson; charset=utf-8",
     )
+    response.call_on_close(credentials.close)
     response.headers["Content-Disposition"] = "attachment; filename=accounts.jsonl"
     response.headers["Cache-Control"] = "no-store"
     return response

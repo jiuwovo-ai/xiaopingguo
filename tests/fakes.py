@@ -267,16 +267,21 @@ class RecordingConnection:
         self.commits = 0
         self.rollbacks = 0
         self.closes = 0
+        self.closed = False
         self.fail_at = fail_at
         self.cursor_fetch_hook = None
 
     def execute(self, statement, parameters=None):
+        if self.closed:
+            raise RuntimeError("connection is closed")
         self.executed.append((statement, parameters))
         if self.fail_at == len(self.executed) - 1:
             raise RuntimeError("database execution failed")
         return ScriptedResult(self)
 
     def cursor(self, name=None):
+        if self.closed:
+            raise RuntimeError("connection is closed")
         cursor = RecordingServerCursor(self, name)
         self.cursors.append(cursor)
         return cursor
@@ -289,6 +294,7 @@ class RecordingConnection:
 
     def close(self):
         self.closes += 1
+        self.closed = True
 
 
 class RecordingServerCursor:
@@ -307,9 +313,13 @@ class RecordingServerCursor:
         self.closed = True
 
     def execute(self, statement, parameters=None):
+        if self.connection.closed:
+            raise RuntimeError("connection is closed")
         self.executed.append((statement, parameters))
 
     def fetchmany(self, size):
+        if self.connection.closed:
+            raise RuntimeError("connection is closed")
         if self.connection.cursor_fetch_hook is not None:
             self.connection.cursor_fetch_hook()
         self.fetchmany_calls.append(size)
@@ -318,6 +328,8 @@ class RecordingServerCursor:
         return rows
 
     def fetchone(self):
+        if self.connection.closed:
+            raise RuntimeError("connection is closed")
         if self.connection.cursor_fetch_hook is not None:
             self.connection.cursor_fetch_hook()
         self.fetchone_calls += 1

@@ -3,7 +3,8 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from flask import g
+from flask import request
+from werkzeug.test import EnvironBuilder
 
 from mail_manager import create_app, db
 from mail_manager.accounts import (
@@ -399,36 +400,21 @@ def test_export_over_limit_returns_413_without_starting_decryption(account_app):
     assert cipher.decrypt_calls == []
 
 
-def test_export_stream_keeps_request_context_for_default_repository(
-    monkeypatch,
-):
+def _open_wsgi_export(monkeypatch):
     cipher = FakeCredentialCipher()
-    cipher.add("password-ciphertext", "password")
-    cipher.add("token-ciphertext", "token")
-    connection = RecordingConnection(
+    cipher.add("password-one", "decrypted-password-one")
+    cipher.add("token-one", "decrypted-token-one")
+    cipher.add("password-two", "decrypted-password-two")
+    cipher.add("token-two", "decrypted-token-two")
+    regular_connection = RecordingConnection()
+    export_connection = RecordingConnection(
         cursor_rows=[
-            (
-                "person@example.test",
-                "password-ciphertext",
-                "client-id",
-                "token-ciphertext",
-                1,
-            )
+            ("one@example.test", "password-one", "client-one", "token-one", 2),
+            ("two@example.test", "password-two", "client-two", "token-two", 2),
         ]
     )
-    context_events = []
-
-    def get_db_spy():
-        context_events.append(("get-db", g.get("db") is None))
-        g.db = connection
-        return connection
-
-    def fetch_spy():
-        context_events.append(("fetch", g.db is connection))
-
-    connection.cursor_fetch_hook = fetch_spy
-    monkeypatch.setattr(db, "get_db", get_db_spy)
-    monkeypatch.setattr(db, "connect_database", lambda _url: connection)
+    connections = iter((regular_connection, export_connection))
+    monkeypatch.setattr(db, "connect_database", lambda _url: next(connections))
     app = create_app(
         {
             "TESTING": True,
@@ -438,18 +424,51 @@ def test_export_stream_keeps_request_context_for_default_repository(
         },
         settings=Settings.from_mapping(VALID_MAPPING),
     )
+
+    @app.before_request
+    def open_regular_request_connection():
+        if request.path == "/api/accounts/export":
+            db.get_db()
+
     client = app.test_client()
     headers = _login_headers(client)
+    cookie = client.get_cookie("mail_session")
+    builder = EnvironBuilder(
+        path="/api/accounts/export",
+        method="POST",
+        headers={**headers, "Cookie": f"mail_session={cookie.value}"},
+    )
+    environ = builder.get_environ()
+    response_state = {}
 
-    response = client.post("/api/accounts/export", headers=headers, buffered=False)
-    chunks = iter(response.response)
-    assert next(chunks) == b""
-    record = json.loads(next(chunks))
-    response.close()
+    def start_response(status, response_headers, _exc_info=None):
+        response_state["status"] = status
+        response_state["headers"] = response_headers
 
-    assert record["email"] == "person@example.test"
-    assert context_events[0][0] == "get-db"
-    assert all(active for _, active in context_events)
+    iterable = app.wsgi_app(environ, start_response)
+    builder.close()
+    return iterable, response_state, regular_connection, export_connection
+
+
+@pytest.mark.parametrize("consume_all", [True, False])
+def test_wsgi_export_owns_connection_past_request_teardown(monkeypatch, consume_all):
+    iterable, response_state, regular, export = _open_wsgi_export(monkeypatch)
+
+    assert response_state["status"].startswith("200")
+    assert regular.closed is True
+    assert export.closed is False
+    if consume_all:
+        records = [
+            json.loads(line) for line in b"".join(iterable).decode("utf-8").splitlines()
+        ]
+        assert [record["email"] for record in records] == [
+            "one@example.test",
+            "two@example.test",
+        ]
+    else:
+        iterable.close()
+
+    assert export.closed is True
 
 
 def test_patch_allows_only_boolean_bound(account_app):
@@ -658,7 +677,7 @@ def test_postgres_export_preflights_and_streams_in_one_named_cursor_snapshot():
         ("two@example.test", "password-two", "client-two", "token-two", 2),
     ]
     connection = RecordingConnection(cursor_rows=encrypted_rows)
-    repository = PostgresAccountRepository(connection)
+    repository = PostgresAccountRepository(export_connection_source=connection)
 
     records = repository.iter_encrypted_credentials(limit=10, batch_size=1)
     assert len(connection.cursors) == 1
@@ -682,13 +701,14 @@ def test_postgres_export_preflights_and_streams_in_one_named_cursor_snapshot():
     assert cursor.closed is True
     assert connection.commits == 1
     assert connection.rollbacks == 0
+    assert connection.closes == 1
 
 
 def test_postgres_export_limit_failure_rolls_back_before_returning_stream():
     connection = RecordingConnection(
         cursor_rows=[("one@example.test", "password-one", "client-one", "token-one", 2)]
     )
-    repository = PostgresAccountRepository(connection)
+    repository = PostgresAccountRepository(export_connection_source=connection)
 
     with pytest.raises(ExportLimitError):
         repository.iter_encrypted_credentials(limit=1)
@@ -699,6 +719,7 @@ def test_postgres_export_limit_failure_rolls_back_before_returning_stream():
     assert cursor.fetchmany_calls == []
     assert connection.commits == 0
     assert connection.rollbacks == 1
+    assert connection.closes == 1
 
 
 def test_postgres_export_client_disconnect_closes_cursor_and_transaction():
@@ -708,7 +729,9 @@ def test_postgres_export_client_disconnect_closes_cursor_and_transaction():
             ("two@example.test", "password-two", "client-two", "token-two", 2),
         ]
     )
-    records = PostgresAccountRepository(connection).iter_encrypted_credentials(limit=10)
+    records = PostgresAccountRepository(
+        export_connection_source=connection
+    ).iter_encrypted_credentials(limit=10)
 
     assert next(records).email == "one@example.test"
     records.close()
@@ -716,13 +739,14 @@ def test_postgres_export_client_disconnect_closes_cursor_and_transaction():
     assert connection.cursors[0].closed is True
     assert connection.commits == 0
     assert connection.rollbacks == 1
+    assert connection.closes == 1
 
 
 def test_service_export_close_before_first_record_releases_preflight_cursor():
     connection = RecordingConnection(
         cursor_rows=[("one@example.test", "password-one", "client-one", "token-one", 1)]
     )
-    repository = PostgresAccountRepository(connection)
+    repository = PostgresAccountRepository(export_connection_source=connection)
     records = AccountsService(repository, FakeCredentialCipher()).export(limit=10)
 
     records.close()
@@ -730,6 +754,17 @@ def test_service_export_close_before_first_record_releases_preflight_cursor():
     assert connection.cursors[0].closed is True
     assert connection.commits == 0
     assert connection.rollbacks == 1
+    assert connection.closes == 1
+
+
+def test_recording_cursor_rejects_fetch_after_connection_close():
+    connection = RecordingConnection(cursor_rows=[("row",)])
+    cursor = connection.cursor(name="export")
+
+    connection.close()
+
+    with pytest.raises(RuntimeError, match="connection is closed"):
+        cursor.fetchmany(1)
 
 
 def test_postgres_credentials_patch_and_deletes_are_parameterized():
