@@ -32,7 +32,7 @@ Caddy 负责 TLS、请求体限制和安全响应头；Gunicorn 只监听 `127.0
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install --require-hashes -r requirements.lock
-python -m pip install --no-deps -e .
+python -m pip install --no-build-isolation --no-deps -e .
 npm ci
 ```
 

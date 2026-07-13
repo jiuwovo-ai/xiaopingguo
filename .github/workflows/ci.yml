@@ -33,7 +33,7 @@ jobs:
       - name: Install locked dependencies
         run: |
           python -m pip install --require-hashes -r requirements.lock
-          python -m pip install --no-deps -e .
+          python -m pip install --no-build-isolation --no-deps -e .
       - name: Lint Python
         run: python -m ruff check .
       - name: Compile Python
@@ -76,7 +76,7 @@ jobs:
       - name: Install locked dependencies
         run: |
           python -m pip install --require-hashes -r requirements.lock
-          python -m pip install --no-deps -e .
+          python -m pip install --no-build-isolation --no-deps -e .
       - name: Run PostgreSQL integration tests
         run: python -m pytest tests/test_postgres_integration.py -v
 

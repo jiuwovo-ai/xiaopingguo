@@ -43,6 +43,7 @@ def test_readme_documents_safe_install_operations_and_architecture():
     assert "ACCESS_PASSWORD" in readme
     assert "SESSION_SECRET" in readme
     assert "Fernet.generate_key" in readme
+    assert "--no-build-isolation --no-deps -e ." in readme
     assert "flask --app 'mail_manager:create_app()' init-db" in readme
     assert "TEST_DATABASE_URL" in readme
     assert "127.0.0.1:5000" in readme

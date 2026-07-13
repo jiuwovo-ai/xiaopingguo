@@ -20,6 +20,7 @@ def test_ci_installs_locked_dependencies_and_runs_all_release_gates():
 
     for command in (
         "--require-hashes -r requirements.lock",
+        "--no-build-isolation --no-deps -e .",
         "npm ci",
         'pytest tests -m "not postgres"',
         "pytest tests/test_postgres_integration.py",
