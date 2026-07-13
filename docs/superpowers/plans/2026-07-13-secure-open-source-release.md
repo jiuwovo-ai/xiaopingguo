@@ -487,7 +487,7 @@ def test_rotated_token_is_persisted_before_graph_read(service_factory):
 
 - [ ] **步骤 2：编写错误状态和串行锁测试**
 
-测试 `InvalidGrant` 才把 `token_valid` 置 false；429、超时和 5xx 保持原状态。使用带屏障的 fake repository 启动两个线程，断言同一 account ID 的 advisory lock 临界区最大并发为 1。
+测试 `InvalidGrant` 才把 `token_valid` 置 false；429、超时和 5xx 保持原状态。使用带屏障的 fake repository 启动两个线程，断言同一 account ID 的刷新租约最多只有一个持有者，不同 account ID 可以并行刷新。
 
 - [ ] **步骤 3：编写绑定域名和验证码测试**
 
@@ -508,7 +508,7 @@ def test_spoofed_openai_sender(sender):
 
 预期：FAIL，MailService 和辅助函数不存在。
 
-- [ ] **步骤 5：实现 MailService 和 PostgreSQL advisory lock**
+- [ ] **步骤 5：实现 MailService 和 PostgreSQL 短事务租约**
 
 固定 API：`POST /api/accounts/{id}/mail`、`POST /api/accounts/{id}/verify-code`、`POST /api/accounts/check-bound`、`POST /api/accounts/random-unbound`。前端只提交 ID、folder、limit、keyword；后端用短事务领取带过期时间的账号刷新租约，在事务外完成 OAuth，再用租约 token 做 CAS 加密持久化，成功提交后读取 Graph 邮件。旧租约不得覆盖较新的刷新结果。
 
