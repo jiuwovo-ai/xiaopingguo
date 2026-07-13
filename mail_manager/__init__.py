@@ -1,9 +1,11 @@
 from collections.abc import Mapping
 
 from flask import Flask
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from mail_manager.config import Settings
 from mail_manager import db
+from mail_manager import auth
 
 
 __all__ = ["Settings", "create_app"]
@@ -36,6 +38,10 @@ def create_app(
     if test_config is not None:
         app.config.from_mapping(test_config)
 
+    if app.config["TRUST_PROXY"]:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
     db.init_app(app)
+    auth.init_app(app)
 
     return app
