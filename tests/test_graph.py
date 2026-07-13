@@ -1,5 +1,6 @@
 from importlib import import_module
 from urllib.parse import parse_qs, urlsplit
+import json
 import traceback
 
 import pytest
@@ -42,6 +43,40 @@ class StaticSession:
         return self.response
 
 
+class InfiniteResponse(ChunkedResponse):
+    def __init__(self, *, headers=None, status_code):
+        super().__init__([], headers=headers, status_code=status_code)
+        self.iterated = False
+
+    def iter_content(self, chunk_size):
+        self.chunk_size = chunk_size
+        self.iterated = True
+        while True:
+            yield b"x" * chunk_size
+
+
+class PagingSession:
+    def __init__(self, *, page_size, page_count):
+        self.page_size = page_size
+        self.page_count = page_count
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        index = len(self.calls)
+        self.calls.append((url, kwargs))
+        payload = {"value": [{"id": f"message-{index}"}]}
+        if index + 1 < self.page_count:
+            payload["@odata.nextLink"] = (
+                f"{graph.GRAPH_BASE}/me/messages?$skiptoken=page-{index + 1}"
+            )
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        body += b" " * (self.page_size - len(body))
+        return ChunkedResponse(
+            [body],
+            headers={"Content-Length": str(len(body))},
+        )
+
+
 def test_graph_client_exposes_fixed_microsoft_endpoints():
     assert graph.TOKEN_URL == (
         "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
@@ -49,6 +84,7 @@ def test_graph_client_exposes_fixed_microsoft_endpoints():
     assert graph.GRAPH_BASE == "https://graph.microsoft.com/v1.0"
     assert graph.TOKEN_RESPONSE_MAX_BYTES == 64 * 1024
     assert graph.GRAPH_RESPONSE_MAX_BYTES == 2 * 1024 * 1024
+    assert graph.GRAPH_TOTAL_MAX_BYTES == 8 * 1024 * 1024
 
     with pytest.raises(TypeError):
         graph.GraphClient(timeout=None)
@@ -276,6 +312,35 @@ def test_refresh_maps_server_errors_to_upstream_unavailable(requests_mock, statu
         graph.GraphClient().refresh("client-id", "refresh-secret")
 
 
+@pytest.mark.parametrize(
+    ("status_code", "expected_error"),
+    [
+        (429, graph.UpstreamRateLimited),
+        (503, graph.UpstreamUnavailable),
+    ],
+)
+def test_refresh_classifies_error_status_without_reading_an_infinite_body(
+    status_code, expected_error
+):
+    response = InfiniteResponse(
+        status_code=status_code,
+        headers={
+            "Content-Length": str(graph.TOKEN_RESPONSE_MAX_BYTES + 1),
+            "Retry-After": "17",
+        },
+    )
+
+    with pytest.raises(expected_error) as captured:
+        graph.GraphClient(session=StaticSession(response)).refresh(
+            "client-id", "refresh-secret"
+        )
+
+    assert response.iterated is False
+    assert response.closed is True
+    if status_code == 429:
+        assert captured.value.retry_after == 17
+
+
 @pytest.mark.parametrize("network_error", [requests.Timeout, requests.ConnectionError])
 def test_refresh_maps_network_failures_to_upstream_unavailable(
     requests_mock, network_error
@@ -484,6 +549,18 @@ def test_list_messages_maps_invalid_grant_body_to_protocol_error(requests_mock):
     assert not isinstance(captured.value, graph.InvalidGrant)
 
 
+def test_list_messages_does_not_read_a_400_response_body():
+    response = InfiniteResponse(status_code=400)
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient(session=StaticSession(response)).list_messages(
+            "access-secret", "inbox", 10
+        )
+
+    assert response.iterated is False
+    assert response.closed is True
+
+
 def test_list_messages_sanitizes_authorization_and_response_failures(requests_mock):
     access_secret = "access-secret"
     response_secret = "response-secret"
@@ -629,3 +706,33 @@ def test_list_messages_allows_one_message_per_page_up_to_the_limit(requests_mock
         f"message-{index}" for index in range(100)
     ]
     assert requests_mock.call_count == 100
+
+
+def test_list_messages_stops_before_following_pages_beyond_total_byte_budget():
+    session = PagingSession(
+        page_size=graph.GRAPH_RESPONSE_MAX_BYTES,
+        page_count=100,
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError) as captured:
+        graph.GraphClient(session=session).list_messages("access-secret", "inbox", 100)
+
+    assert len(session.calls) == 4
+    assert "skiptoken" not in str(captured.value)
+    assert all(call[1]["stream"] is True for call in session.calls)
+
+
+def test_list_messages_accepts_pages_equal_to_the_total_byte_budget():
+    session = PagingSession(
+        page_size=graph.GRAPH_RESPONSE_MAX_BYTES,
+        page_count=4,
+    )
+
+    result = graph.GraphClient(session=session).list_messages(
+        "access-secret", "inbox", 100
+    )
+
+    assert [message["id"] for message in result] == [
+        f"message-{index}" for index in range(4)
+    ]
+    assert len(session.calls) == 4

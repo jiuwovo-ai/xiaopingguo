@@ -14,6 +14,7 @@ OAUTH_SCOPE = "offline_access openid profile Mail.Read"
 MAX_RETRY_AFTER_SECONDS = 3600
 TOKEN_RESPONSE_MAX_BYTES = 64 * 1024
 GRAPH_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+GRAPH_TOTAL_MAX_BYTES = 8 * 1024 * 1024
 REQUEST_TIMEOUT = (5, 15)
 RESPONSE_CHUNK_SIZE = 64 * 1024
 
@@ -98,7 +99,7 @@ def _bounded_response_body(response, max_bytes):
                     "Microsoft Graph response exceeded the size limit"
                 ) from None
             chunks.append(bytes(chunk))
-        return b"".join(chunks)
+        return b"".join(chunks), total_bytes
     except requests.RequestException:
         raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
     finally:
@@ -108,28 +109,42 @@ def _bounded_response_body(response, max_bytes):
             pass
 
 
-def _raise_for_upstream_status(response, body, *, oauth):
+def _close_response(response):
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _raise_for_upstream_status(response, *, oauth):
     if response.status_code == 429:
-        raise UpstreamRateLimited(
-            _retry_after_seconds(response.headers.get("Retry-After"))
-        ) from None
+        retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
+        _close_response(response)
+        raise UpstreamRateLimited(retry_after) from None
     if 500 <= response.status_code < 600:
+        _close_response(response)
         raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
     if 400 <= response.status_code < 500:
-        payload = _json_mapping(body)
-        if oauth and payload.get("error") == "invalid_grant":
-            raise InvalidGrant("Microsoft refresh token is invalid") from None
+        if oauth and response.status_code == 400:
+            return
+        _close_response(response)
         raise UpstreamProtocolError("Microsoft Graph rejected the request") from None
     if not 200 <= response.status_code < 300:
+        _close_response(response)
         raise UpstreamProtocolError(
             "Microsoft Graph returned an unexpected status"
         ) from None
 
 
 def _response_json(response, max_bytes, *, oauth):
-    body = _bounded_response_body(response, max_bytes)
-    _raise_for_upstream_status(response, body, oauth=oauth)
-    return _json_mapping(body)
+    _raise_for_upstream_status(response, oauth=oauth)
+    body, bytes_read = _bounded_response_body(response, max_bytes)
+    payload = _json_mapping(body)
+    if oauth and response.status_code == 400:
+        if payload.get("error") == "invalid_grant":
+            raise InvalidGrant("Microsoft refresh token is invalid") from None
+        raise UpstreamProtocolError("Microsoft Graph rejected the request") from None
+    return payload, bytes_read
 
 
 class GraphClient:
@@ -155,7 +170,7 @@ class GraphClient:
         except requests.RequestException:
             raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
 
-        payload = _response_json(response, TOKEN_RESPONSE_MAX_BYTES, oauth=True)
+        payload, _ = _response_json(response, TOKEN_RESPONSE_MAX_BYTES, oauth=True)
         access_token = payload.get("access_token")
         if not isinstance(access_token, str) or not access_token.strip():
             raise UpstreamProtocolError(
@@ -187,6 +202,7 @@ class GraphClient:
             "$select": "id,subject,from,receivedDateTime,body,bodyPreview",
         }
         messages = []
+        remaining_total_bytes = GRAPH_TOTAL_MAX_BYTES
         _, initial_url_key = _trusted_next_link(url)
         seen_urls = {initial_url_key}
         page_count = 0
@@ -204,7 +220,9 @@ class GraphClient:
             except requests.RequestException:
                 raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
 
-            payload = _response_json(response, GRAPH_RESPONSE_MAX_BYTES, oauth=False)
+            page_max_bytes = min(GRAPH_RESPONSE_MAX_BYTES, remaining_total_bytes)
+            payload, page_bytes = _response_json(response, page_max_bytes, oauth=False)
+            remaining_total_bytes -= page_bytes
             page_messages = payload.get("value")
             if not isinstance(page_messages, list):
                 raise UpstreamProtocolError(
@@ -224,6 +242,10 @@ class GraphClient:
             next_link = payload.get("@odata.nextLink")
             if next_link is None:
                 return messages
+            if remaining_total_bytes <= 0:
+                raise UpstreamProtocolError(
+                    "Microsoft Graph pagination exceeded the total size limit"
+                ) from None
             trusted_next_link, next_link_key = _trusted_next_link(next_link)
             if next_link_key in seen_urls:
                 raise UpstreamProtocolError(
