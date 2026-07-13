@@ -44,8 +44,10 @@ class Settings:
 
         try:
             Fernet(self.CREDENTIALS_ENCRYPTION_KEY.encode("ascii"))
-        except (TypeError, ValueError, UnicodeEncodeError) as exc:
-            raise ValueError("CREDENTIALS_ENCRYPTION_KEY must be a valid Fernet key") from exc
+        except (TypeError, ValueError, UnicodeEncodeError):
+            raise ValueError(
+                "CREDENTIALS_ENCRYPTION_KEY must be a valid Fernet key"
+            ) from None
 
         _validate_public_origin(self.PUBLIC_ORIGIN)
 
@@ -85,8 +87,8 @@ def _validate_database_url(value: str) -> None:
     try:
         parsed = urlsplit(value)
         port = parsed.port
-    except ValueError as exc:
-        raise ValueError("DATABASE_URL must be a valid PostgreSQL URL") from exc
+    except ValueError:
+        raise ValueError("DATABASE_URL must be a valid PostgreSQL URL") from None
 
     if (
         parsed.scheme not in {"postgres", "postgresql"}
@@ -102,8 +104,8 @@ def _validate_public_origin(value: str) -> None:
     try:
         parsed = urlsplit(value)
         port = parsed.port
-    except ValueError as exc:
-        raise ValueError("PUBLIC_ORIGIN must be a single http/https origin") from exc
+    except ValueError:
+        raise ValueError("PUBLIC_ORIGIN must be a single http/https origin") from None
 
     if (
         any(character in value for character in ", \t\r\n?#")
@@ -158,8 +160,10 @@ def _read_positive_int(
         raise ValueError(f"{environment_name} must be a positive integer")
     try:
         parsed = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{environment_name} must be a positive integer") from exc
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{environment_name} must be a positive integer"
+        ) from None
     if parsed <= 0:
         raise ValueError(f"{environment_name} must be a positive integer")
     return parsed

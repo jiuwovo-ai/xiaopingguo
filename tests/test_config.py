@@ -1,3 +1,4 @@
+import traceback
 from dataclasses import FrozenInstanceError
 
 import pytest
@@ -48,6 +49,17 @@ def test_settings_reject_invalid_security_values(key, value):
 
     with pytest.raises(ValueError, match=key):
         Settings.from_mapping(mapping)
+
+
+def test_invalid_database_url_error_does_not_reveal_parser_input():
+    secret = "database-secret"
+    mapping = {**VALID_MAPPING, "DATABASE_URL": f"postgresql://db:{secret}"}
+
+    with pytest.raises(ValueError, match="DATABASE_URL") as error:
+        Settings.from_mapping(mapping)
+
+    formatted_exception = "".join(traceback.format_exception(error.value))
+    assert secret not in formatted_exception
 
 
 @pytest.mark.parametrize(
