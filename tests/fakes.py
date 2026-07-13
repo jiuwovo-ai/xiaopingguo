@@ -1,5 +1,8 @@
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from threading import Lock
+
+from mail_manager.models import AccountMetadata
 
 
 class MutableClock:
@@ -33,9 +36,7 @@ class FakeAuthRepository:
         cutoff = now - timedelta(minutes=15)
         for client_key, updated_at in tuple(self.failure_updated_at.items()):
             locked_until = self.locked_until_by_client.get(client_key)
-            if updated_at < cutoff and (
-                locked_until is None or locked_until <= now
-            ):
+            if updated_at < cutoff and (locked_until is None or locked_until <= now):
                 self.failures.pop(client_key, None)
                 self.failure_updated_at.pop(client_key, None)
                 self.locked_until_by_client.pop(client_key, None)
@@ -101,6 +102,137 @@ class FakeAuthRepository:
         self.deleted_sessions.append(session_hash)
         self.sessions.pop(session_hash, None)
 
+
+@dataclass
+class FakeStoredAccount:
+    id: int
+    email: str
+    email_normalized: str
+    password_ciphertext: str
+    client_id: str
+    refresh_token_ciphertext: str
+    last_refresh_time: object = None
+    bound: bool = False
+    bound_at: object = None
+    token_valid: bool = True
+
+
+class FakeAccountRepository:
+    def __init__(self, accounts=()):
+        self.accounts = {account.id: account for account in accounts}
+        self.import_calls = []
+        self.fail_import_at = None
+
+    def list_accounts(self):
+        return [
+            AccountMetadata(
+                id=account.id,
+                email=account.email,
+                last_refresh_time=account.last_refresh_time,
+                bound=account.bound,
+                bound_at=account.bound_at,
+                token_valid=account.token_valid,
+            )
+            for account in sorted(self.accounts.values(), key=lambda item: item.id)
+        ]
+
+    def upsert_accounts(self, accounts):
+        snapshot = self.accounts.copy()
+        incoming = list(accounts)
+        self.import_calls.append(incoming)
+        try:
+            for index, account in enumerate(incoming):
+                if self.fail_import_at == index:
+                    raise RuntimeError("database import failed")
+                existing = next(
+                    (
+                        stored
+                        for stored in self.accounts.values()
+                        if stored.email_normalized == account.email_normalized
+                    ),
+                    None,
+                )
+                if existing is None:
+                    account_id = max(self.accounts, default=0) + 1
+                    self.accounts[account_id] = FakeStoredAccount(
+                        id=account_id,
+                        email=account.email,
+                        email_normalized=account.email_normalized,
+                        password_ciphertext=account.password_ciphertext,
+                        client_id=account.client_id,
+                        refresh_token_ciphertext=account.refresh_token_ciphertext,
+                    )
+                    continue
+                self.accounts[existing.id] = replace(
+                    existing,
+                    email=account.email,
+                    password_ciphertext=account.password_ciphertext,
+                    client_id=account.client_id,
+                    refresh_token_ciphertext=account.refresh_token_ciphertext,
+                    token_valid=True,
+                )
+        except BaseException:
+            self.accounts = snapshot
+            raise
+        return len(incoming)
+
+    def get_credentials(self, account_id):
+        return self.accounts.get(account_id)
+
+    def list_credentials(self):
+        return sorted(self.accounts.values(), key=lambda item: item.id)
+
+    def update_flags(self, account_id, changes, now):
+        account = self.accounts.get(account_id)
+        if account is None:
+            return None
+        bound = changes.get("bound", account.bound)
+        token_valid = changes.get("token_valid", account.token_valid)
+        updated = replace(
+            account,
+            bound=bound,
+            bound_at=now if bound else None,
+            token_valid=token_valid,
+        )
+        self.accounts[account_id] = updated
+        return self.list_accounts()[
+            [item.id for item in self.list_accounts()].index(account_id)
+        ]
+
+    def delete_account(self, account_id):
+        return self.accounts.pop(account_id, None) is not None
+
+    def delete_accounts(self, account_ids):
+        if any(account_id not in self.accounts for account_id in account_ids):
+            return False
+        for account_id in account_ids:
+            del self.accounts[account_id]
+        return True
+
+
+class FakeCredentialCipher:
+    def __init__(self):
+        self.encrypt_calls = []
+        self.decrypt_calls = []
+        self._plaintext_by_ciphertext = {}
+        self.fail_encrypt_on = None
+
+    def add(self, ciphertext, plaintext):
+        self._plaintext_by_ciphertext[ciphertext] = plaintext
+
+    def encrypt(self, plaintext):
+        self.encrypt_calls.append(plaintext)
+        if plaintext == self.fail_encrypt_on:
+            raise RuntimeError("encryption failed")
+        ciphertext = f"opaque-ciphertext-{len(self.encrypt_calls)}"
+        self._plaintext_by_ciphertext[ciphertext] = plaintext
+        return ciphertext
+
+    def decrypt(self, ciphertext):
+        self.decrypt_calls.append(ciphertext)
+        return self._plaintext_by_ciphertext[ciphertext]
+
+
 class ScriptedResult:
     def __init__(self, connection):
         self.connection = connection
@@ -108,16 +240,24 @@ class ScriptedResult:
     def fetchone(self):
         return self.connection.rows.pop(0) if self.connection.rows else None
 
+    def fetchall(self):
+        rows = self.connection.rows
+        self.connection.rows = []
+        return rows
+
 
 class RecordingConnection:
-    def __init__(self, rows=()):
+    def __init__(self, rows=(), fail_at=None):
         self.rows = list(rows)
         self.executed = []
         self.commits = 0
         self.rollbacks = 0
+        self.fail_at = fail_at
 
     def execute(self, statement, parameters=None):
         self.executed.append((statement, parameters))
+        if self.fail_at == len(self.executed) - 1:
+            raise RuntimeError("database execution failed")
         return ScriptedResult(self)
 
     def commit(self):

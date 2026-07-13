@@ -7,6 +7,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from mail_manager.config import Settings
 from mail_manager import db
 from mail_manager import auth
+from mail_manager import accounts
 
 
 __all__ = ["Settings", "create_app"]
@@ -66,5 +67,6 @@ def create_app(
 
     db.init_app(app)
     auth.init_app(app)
+    accounts.init_app(app)
 
     return app

@@ -25,6 +25,23 @@ class RevealedCredentials:
 
 
 @dataclass(frozen=True)
+class EncryptedAccount:
+    email: str
+    email_normalized: str
+    password_ciphertext: str = field(repr=False)
+    client_id: str
+    refresh_token_ciphertext: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class EncryptedCredentials:
+    email: str
+    password_ciphertext: str = field(repr=False)
+    client_id: str
+    refresh_token_ciphertext: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class MailMessage:
     id: str
     subject: str
