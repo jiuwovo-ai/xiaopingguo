@@ -1,0 +1,77 @@
+import { beforeEach, expect, test, vi } from "vitest";
+
+import { ApiClient, ApiError } from "../../mail_manager/static/js/api.js";
+
+
+beforeEach(() => {
+  global.fetch = vi.fn();
+});
+
+
+test("state-changing requests send the in-memory CSRF token", async () => {
+  fetch.mockResolvedValue(Response.json({ imported: 0 }));
+  const api = new ApiClient({ csrfToken: "csrf-value", timeoutMs: 1000 });
+
+  await api.post("/api/accounts/import", { accounts: [] });
+
+  const [url, options] = fetch.mock.calls[0];
+  expect(url).toBe("/api/accounts/import");
+  expect(options.headers["X-CSRF-Token"]).toBe("csrf-value");
+  expect(options.headers.Origin).toBeUndefined();
+  expect(options.credentials).toBe("same-origin");
+});
+
+
+test("mail requests contain an account id but no credential query", async () => {
+  fetch.mockResolvedValue(Response.json({ messages: [] }));
+  const api = new ApiClient({ csrfToken: "csrf-value" });
+
+  await api.post("/api/accounts/7/mail", { folder: "inbox" });
+
+  expect(fetch.mock.calls[0][0]).toBe("/api/accounts/7/mail");
+  expect(fetch.mock.calls[0][0]).not.toMatch(/refresh|token|password/i);
+});
+
+
+test("request timeout aborts fetch and raises a typed error", async () => {
+  vi.useFakeTimers();
+  fetch.mockImplementation((_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason));
+  }));
+  const api = new ApiClient({ timeoutMs: 20 });
+
+  const pending = api.get("/api/accounts");
+  const rejection = expect(pending).rejects.toMatchObject({
+    name: "ApiError",
+    code: "TIMEOUT",
+    status: 0,
+  });
+  await vi.advanceTimersByTimeAsync(20);
+
+  await rejection;
+  vi.useRealTimers();
+});
+
+
+test("401 responses emit an authentication event", async () => {
+  fetch.mockResolvedValue(Response.json({ error: "authentication required" }, { status: 401 }));
+  const api = new ApiClient();
+  const listener = vi.fn();
+  api.addEventListener("unauthorized", listener);
+
+  await expect(api.get("/api/accounts")).rejects.toBeInstanceOf(ApiError);
+
+  expect(listener).toHaveBeenCalledOnce();
+});
+
+
+test("non-success JSON responses become ApiError values", async () => {
+  fetch.mockResolvedValue(Response.json({ error: "invalid request" }, { status: 400 }));
+  const api = new ApiClient();
+
+  await expect(api.post("/api/accounts/import", {})).rejects.toMatchObject({
+    message: "invalid request",
+    status: 400,
+    payload: { error: "invalid request" },
+  });
+});
