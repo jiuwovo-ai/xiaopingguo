@@ -510,7 +510,7 @@ def test_spoofed_openai_sender(sender):
 
 - [ ] **步骤 5：实现 MailService 和 PostgreSQL advisory lock**
 
-固定 API：`POST /api/accounts/{id}/mail`、`POST /api/accounts/{id}/verify-code`、`POST /api/accounts/check-bound`、`POST /api/accounts/random-unbound`。前端只提交 ID、folder、limit、keyword；后端在事务内执行 `pg_advisory_xact_lock(account_id)`、刷新、加密并持久化新 token，然后提交事务并读取 Graph 邮件。
+固定 API：`POST /api/accounts/{id}/mail`、`POST /api/accounts/{id}/verify-code`、`POST /api/accounts/check-bound`、`POST /api/accounts/random-unbound`。前端只提交 ID、folder、limit、keyword；后端用短事务领取带过期时间的账号刷新租约，在事务外完成 OAuth，再用租约 token 做 CAS 加密持久化，成功提交后读取 Graph 邮件。旧租约不得覆盖较新的刷新结果。
 
 绑定检测每批最多 20 个 ID、并发最多 4，结果顺序与请求一致；邮件总量最多 100。验证码只从主题和 body preview 提取，返回来源邮件元数据。
 
@@ -752,7 +752,7 @@ git commit -m "feat: migrate secure mailbox dashboard"
 
 - [ ] **步骤 1：编写标记为 postgres 的集成测试**
 
-测试在独立数据库执行 schema、加密账号 round-trip、session 创建/撤销、登录失败 upsert、同 account advisory lock 串行、不同 account lock 并行、token invalid_grant 状态迁移和批量事务回滚。测试从 `TEST_DATABASE_URL` 读取连接，变量缺失时明确 skip。
+测试在独立数据库执行 schema、加密账号 round-trip、session 创建/撤销、登录失败 upsert、同 account 租约互斥、不同 account 刷新并行、token invalid_grant 状态迁移和批量 repository 事务回滚。测试从 `TEST_DATABASE_URL` 读取连接，变量缺失时明确 skip。
 
 - [ ] **步骤 2：运行本地单元套件确保不依赖 PostgreSQL**
 

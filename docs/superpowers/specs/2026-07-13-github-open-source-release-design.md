@@ -61,7 +61,7 @@ mail_manager/
 
 前端取件只提交 `account_id`、邮箱文件夹和分页参数，后端从数据库读取并解密 OAuth 凭据。邮件接口统一使用 POST，敏感参数不进入查询串。
 
-同一账号的令牌刷新使用 PostgreSQL advisory transaction lock 串行化。OAuth 返回新 refresh token 后先在事务中持久化，再请求 Graph。只有 OAuth 明确返回 `invalid_grant` 时才把账号标记为令牌失效；网络超时、限流和上游 5xx 返回可重试错误，不改变有效状态。成功导入或刷新会恢复 `token_valid`。
+同一账号的令牌刷新使用 PostgreSQL 短事务租约串行化：领取租约后立即提交，OAuth 网络请求不占用数据库事务；刷新结果通过租约 token 做 CAS 持久化，过期租约可恢复且旧请求不能覆盖新 token。新 refresh token 持久化成功后才请求 Graph。只有 OAuth 明确返回 `invalid_grant` 时才把账号标记为令牌失效；网络超时、限流和上游 5xx 返回可重试错误，不改变有效状态。成功导入或刷新会恢复 `token_valid`。
 
 Graph 客户端设置连接和读取超时，处理 `@odata.nextLink`，并限制每次返回的总邮件数。绑定判断仅接受发件域名等于 `openai.com` 或其子域名，不依赖可伪造的主题文本。
 

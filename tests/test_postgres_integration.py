@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import os
+from threading import Barrier, Event
 import uuid
 
 from cryptography.fernet import Fernet
@@ -10,6 +12,9 @@ from mail_manager import db
 from mail_manager.accounts import AccountsService, PostgresAccountRepository
 from mail_manager.auth import LoginOutcome, PostgresAuthRepository
 from mail_manager.crypto import CredentialCipher
+from mail_manager.graph import InvalidGrant
+from mail_manager.mail import PostgresMailRepository, RefreshBusy, TokenCoordinator
+from mail_manager.models import EncryptedAccount
 
 
 pytestmark = pytest.mark.postgres
@@ -194,63 +199,128 @@ def test_fifth_login_failure_locks_client_in_one_repository(database_url, namesp
     assert locked_until is not None
 
 
-def test_advisory_transaction_locks_serialize_only_matching_keys(
+def _create_mail_account(database_url, namespace, suffix, cipher):
+    email = f"{namespace}-{suffix}@example.test"
+    with psycopg.connect(database_url) as connection:
+        service = AccountsService(PostgresAccountRepository(connection), cipher)
+        assert service.import_accounts(
+            {
+                "accounts": [
+                    {
+                        "email": email,
+                        "password": f"password-{suffix}",
+                        "clientId": f"client-{suffix}",
+                        "refreshToken": f"refresh-{suffix}",
+                    }
+                ]
+            },
+            1,
+        ) == 1
+        return connection.execute(
+            "SELECT id FROM accounts WHERE email_normalized = %s",
+            (email,),
+        ).fetchone()[0]
+
+
+def test_token_coordinator_lease_blocks_only_the_same_account(
     database_url, namespace
 ):
-    first = psycopg.connect(database_url)
-    second = psycopg.connect(database_url)
-    try:
-        first.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"{namespace}-same",),
+    cipher = CredentialCipher(Fernet.generate_key().decode("ascii"))
+    first_id = _create_mail_account(database_url, namespace, "first", cipher)
+    second_id = _create_mail_account(database_url, namespace, "second", cipher)
+    entered = Event()
+    release = Event()
+
+    class BlockingGraph:
+        def refresh(self, client_id, refresh_token):
+            entered.set()
+            assert release.wait(timeout=5)
+            return f"access-{client_id}", f"rotated-{refresh_token}"
+
+    repository = PostgresMailRepository(lambda: psycopg.connect(database_url))
+    coordinator = TokenCoordinator(repository, BlockingGraph, cipher)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        active = executor.submit(coordinator.access_token, first_id)
+        assert entered.wait(timeout=5)
+        with pytest.raises(RefreshBusy):
+            coordinator.access_token(first_id)
+        release.set()
+        assert active.result(timeout=5) == "access-client-first"
+
+    barrier = Barrier(2)
+
+    class ParallelGraph:
+        def refresh(self, client_id, refresh_token):
+            barrier.wait(timeout=5)
+            return f"access-{client_id}", f"rotated-again-{refresh_token}"
+
+    coordinator = TokenCoordinator(repository, ParallelGraph, cipher)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(coordinator.access_token, (first_id, second_id))
         )
 
-        same_key_available = second.execute(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"{namespace}-same",),
-        ).fetchone()[0]
-        different_key_available = second.execute(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"{namespace}-different",),
-        ).fetchone()[0]
-        second.rollback()
-
-        assert same_key_available is False
-        assert different_key_available is True
-
-        first.rollback()
-        released_key_available = second.execute(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"{namespace}-same",),
-        ).fetchone()[0]
-        second.rollback()
-
-        assert released_key_available is True
-    finally:
-        first.close()
-        second.close()
+    assert results == ["access-client-first", "access-client-second"]
 
 
-def test_transaction_rolls_back_all_writes(database_url, namespace):
-    email = f"{namespace}@example.test"
+def test_invalid_grant_marks_token_invalid_and_releases_lease(
+    database_url, namespace
+):
+    cipher = CredentialCipher(Fernet.generate_key().decode("ascii"))
+    account_id = _create_mail_account(database_url, namespace, "invalid", cipher)
+
+    class InvalidGrantGraph:
+        def refresh(self, _client_id, _refresh_token):
+            raise InvalidGrant("refresh grant is invalid")
+
+    repository = PostgresMailRepository(lambda: psycopg.connect(database_url))
+    coordinator = TokenCoordinator(repository, InvalidGrantGraph, cipher)
+
+    with pytest.raises(InvalidGrant):
+        coordinator.access_token(account_id)
+
     with psycopg.connect(database_url) as connection:
-        with pytest.raises(RuntimeError, match="force rollback"):
-            with db.transaction(connection):
-                connection.execute(
-                    """
-                    INSERT INTO accounts (
-                        email, email_normalized, password_ciphertext,
-                        client_id, refresh_token_ciphertext
-                    )
-                    VALUES (%s, %s, %s, %s, %s)
-                    """,
-                    (email, email, "ciphertext", "client", "refresh-ciphertext"),
-                )
-                raise RuntimeError("force rollback")
+        token_valid, lease, expires_at = connection.execute(
+            """
+            SELECT token_valid, refresh_lease_token, refresh_lease_expires_at
+            FROM accounts
+            WHERE id = %s
+            """,
+            (account_id,),
+        ).fetchone()
+
+    assert token_valid is False
+    assert lease is None
+    assert expires_at is None
+
+
+def test_batch_repository_rolls_back_every_account_on_database_error(
+    database_url, namespace
+):
+    email = f"{namespace}-valid@example.test"
+    valid = EncryptedAccount(
+        email=email,
+        email_normalized=email,
+        password_ciphertext="ciphertext",
+        client_id="client",
+        refresh_token_ciphertext="refresh-ciphertext",
+    )
+    invalid = EncryptedAccount(
+        email=None,
+        email_normalized=f"{namespace}-invalid@example.test",
+        password_ciphertext="ciphertext",
+        client_id="client",
+        refresh_token_ciphertext="refresh-ciphertext",
+    )
+
+    with psycopg.connect(database_url) as connection:
+        repository = PostgresAccountRepository(connection)
+        with pytest.raises(psycopg.errors.NotNullViolation):
+            repository.upsert_accounts((valid, invalid))
 
         count = connection.execute(
-            "SELECT COUNT(*) FROM accounts WHERE email_normalized = %s",
-            (email,),
+            "SELECT COUNT(*) FROM accounts WHERE email_normalized LIKE %s",
+            (f"{namespace}%",),
         ).fetchone()[0]
 
     assert count == 0
