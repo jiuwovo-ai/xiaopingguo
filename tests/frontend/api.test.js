@@ -125,3 +125,31 @@ test("a 401 aborts sibling requests before emitting unauthorized", async () => {
 
   expect(listener).toHaveBeenCalledOnce();
 });
+
+
+test("callers can keep an expected 401 local to one request", async () => {
+  fetch.mockImplementation((url, { signal }) => {
+    if (url === "/api/login") {
+      return Promise.resolve(Response.json({ error: "invalid credentials" }, { status: 401 }));
+    }
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason));
+    });
+  });
+  const api = new ApiClient();
+  const listener = vi.fn();
+  api.addEventListener("unauthorized", listener);
+  const sibling = expect(api.get("/api/accounts")).rejects.toMatchObject({ code: "ABORTED" });
+
+  await expect(api.post("/api/login", { password: "wrong" }, {
+    notifyUnauthorized: false,
+  })).rejects.toMatchObject({
+    message: "invalid credentials",
+    status: 401,
+  });
+
+  expect(listener).not.toHaveBeenCalled();
+  expect(api.activeRequestCount).toBe(1);
+  api.abortAll();
+  await sibling;
+});

@@ -86,7 +86,11 @@ export class ApiClient extends EventTarget {
     return this.request("DELETE", path, { ...options, body });
   }
 
-  async request(method, path, { body, responseType = "json", signal } = {}) {
+  async request(
+    method,
+    path,
+    { body, responseType = "json", signal, notifyUnauthorized = true } = {},
+  ) {
     assertApiPath(path);
     const normalizedMethod = method.toUpperCase();
     const controller = new AbortController();
@@ -125,7 +129,7 @@ export class ApiClient extends EventTarget {
         response.ok ? responseType : "json",
       );
       if (!response.ok) {
-        if (response.status === 401) {
+        if (response.status === 401 && notifyUnauthorized) {
           this.abortAll();
           this.dispatchEvent(new Event("unauthorized"));
         }

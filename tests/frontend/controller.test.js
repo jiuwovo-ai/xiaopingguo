@@ -346,7 +346,11 @@ test.each(["success", "failure"])(
 
     settleLogout(outcome === "success" ? { authenticated: false } : new Error("logout failed"));
     await vi.waitFor(() => {
-      expect(api.post).toHaveBeenCalledWith("/api/login", { password: "correct password" });
+      expect(api.post).toHaveBeenCalledWith(
+        "/api/login",
+        { password: "correct password" },
+        { notifyUnauthorized: false },
+      );
       expect(api.setCsrfToken).toHaveBeenCalledWith("new-session-csrf");
     });
   },
@@ -425,4 +429,34 @@ test("a second login submit cannot start while the first login is pending", asyn
   });
   expect(api.post.mock.calls.filter(([path]) => path === "/api/login")).toHaveLength(1);
   expect(api.setCsrfToken).toHaveBeenLastCalledWith("single-login-csrf");
+});
+
+
+test("invalid login credentials remain a local form error", async () => {
+  const api = new FakeApi();
+  api.get.mockImplementation((path) => {
+    if (path === "/api/check-auth") {
+      return Promise.resolve({ authenticated: false });
+    }
+    throw new Error(`unexpected GET ${path}`);
+  });
+  api.post.mockRejectedValue(new Error("invalid credentials"));
+  await mountPage(api);
+  document.querySelector("#login-password").value = "wrong password";
+
+  document.querySelector("#login-form").dispatchEvent(new Event("submit", {
+    bubbles: true,
+    cancelable: true,
+  }));
+  await vi.waitFor(() => {
+    expect(document.querySelector("#app-status").textContent).toBe("invalid credentials");
+  });
+
+  expect(api.post).toHaveBeenCalledWith(
+    "/api/login",
+    { password: "wrong password" },
+    { notifyUnauthorized: false },
+  );
+  expect(api.abortAll).not.toHaveBeenCalled();
+  expect(document.querySelector("#login-view").hidden).toBe(false);
 });

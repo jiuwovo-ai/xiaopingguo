@@ -385,7 +385,11 @@ export function bootstrap(doc = document, api = new ApiClient()) {
         return;
       }
       const loginEpoch = authEpoch;
-      const result = await api.post("/api/login", { password: suppliedPassword });
+      const result = await api.post(
+        "/api/login",
+        { password: suppliedPassword },
+        { notifyUnauthorized: false },
+      );
       if (loginEpoch !== authEpoch || loginVersion !== authOperationVersion) {
         return;
       }
