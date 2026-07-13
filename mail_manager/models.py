@@ -48,3 +48,19 @@ class MailMessage:
     sender: str
     received_at: datetime
     body_preview: str
+
+
+@dataclass(frozen=True)
+class MailView:
+    id: str
+    subject: str
+    sender: str
+    date: str
+    body_preview: str
+    html: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class AccountSummary:
+    id: int
+    email: str

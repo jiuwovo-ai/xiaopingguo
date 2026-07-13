@@ -336,3 +336,86 @@ class RecordingServerCursor:
         if not self.connection.cursor_rows:
             return None
         return self.connection.cursor_rows.pop(0)
+
+
+class FakeGraphClient:
+    def __init__(self, messages=()):
+        self.messages = list(messages)
+        self.events = []
+        self.refresh_error = None
+        self.list_error = None
+        self.refresh_hook = None
+        self.list_hook = None
+
+    def refresh(self, client_id, refresh_token):
+        self.events.append(("refresh", client_id, refresh_token))
+        if self.refresh_hook is not None:
+            self.refresh_hook(client_id, refresh_token)
+        if self.refresh_error is not None:
+            raise self.refresh_error
+        return f"access-{client_id}", f"rotated-{refresh_token}"
+
+    def list_messages(self, access_token, folder, limit):
+        self.events.append(("list", access_token, folder, limit))
+        if self.list_hook is not None:
+            self.list_hook(access_token, folder, limit)
+        if self.list_error is not None:
+            raise self.list_error
+        return self.messages[:limit]
+
+
+class FakeMailRepository:
+    def __init__(self, accounts=()):
+        self.accounts = {account.id: account for account in accounts}
+        self.events = []
+        self.candidate_limit = None
+
+    def refresh_credentials(self, account_id, graph, cipher, clock):
+        from mail_manager import graph as graph_errors
+        from mail_manager.mail import MailAccountNotFound, TokenInvalid
+
+        account = self.accounts.get(account_id)
+        if account is None:
+            raise MailAccountNotFound
+        if not account.token_valid:
+            raise TokenInvalid
+        refresh_token = cipher.decrypt(account.refresh_token_ciphertext)
+        try:
+            access_token, new_refresh_token = graph.refresh(
+                account.client_id, refresh_token
+            )
+        except graph_errors.InvalidGrant:
+            self.accounts[account_id] = replace(account, token_valid=False)
+            self.events.append(("invalid", account_id))
+            raise
+        ciphertext = cipher.encrypt(new_refresh_token)
+        self.accounts[account_id] = replace(
+            account,
+            refresh_token_ciphertext=ciphertext,
+            token_valid=True,
+            last_refresh_time=clock(),
+        )
+        self.events.append(("persist", account_id, ciphertext))
+        return access_token
+
+    def set_bound(self, account_id, bound, now):
+        account = self.accounts.get(account_id)
+        if account is None:
+            return False
+        self.accounts[account_id] = replace(
+            account,
+            bound=bound,
+            bound_at=now if bound else None,
+        )
+        self.events.append(("bound", account_id, bound))
+        return True
+
+    def random_unbound_candidates(self, limit):
+        from mail_manager.models import AccountSummary
+
+        self.candidate_limit = limit
+        return [
+            AccountSummary(id=account.id, email=account.email)
+            for account in self.accounts.values()
+            if not account.bound and account.token_valid
+        ][:limit]
