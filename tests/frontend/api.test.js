@@ -88,3 +88,40 @@ test("download requests still decode JSON error responses", async () => {
       payload: { error: "request too large" },
     });
 });
+
+
+test("abortAll cancels every active request", async () => {
+  fetch.mockImplementation((_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason));
+  }));
+  const api = new ApiClient();
+  const first = expect(api.get("/api/accounts")).rejects.toMatchObject({ code: "ABORTED" });
+  const second = expect(api.get("/api/check-auth")).rejects.toMatchObject({ code: "ABORTED" });
+
+  api.abortAll();
+
+  await Promise.all([first, second]);
+});
+
+
+test("a 401 aborts sibling requests before emitting unauthorized", async () => {
+  fetch.mockImplementation((url, { signal }) => {
+    if (url === "/api/check-auth") {
+      return Promise.resolve(Response.json({ error: "authentication required" }, { status: 401 }));
+    }
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason));
+    });
+  });
+  const api = new ApiClient();
+  const sibling = expect(api.get("/api/accounts")).rejects.toMatchObject({ code: "ABORTED" });
+  const listener = vi.fn(() => {
+    expect(api.activeRequestCount).toBe(0);
+  });
+  api.addEventListener("unauthorized", listener);
+
+  await expect(api.get("/api/check-auth")).rejects.toMatchObject({ status: 401 });
+  await sibling;
+
+  expect(listener).toHaveBeenCalledOnce();
+});

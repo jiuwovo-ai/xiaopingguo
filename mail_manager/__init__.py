@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from ipaddress import ip_address
 
-from flask import Flask
+from flask import Flask, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from mail_manager.config import Settings
@@ -12,6 +12,23 @@ from mail_manager import mail
 
 
 __all__ = ["Settings", "create_app"]
+
+
+CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self' data:",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "frame-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+    )
+)
 
 
 class _TrustedProxyFix:
@@ -71,5 +88,26 @@ def create_app(
     auth.init_app(app)
     accounts.init_app(app)
     mail.init_app(app)
+
+    @app.get("/")
+    def index():
+        return app.send_static_file("index.html")
+
+    @app.after_request
+    def secure_response(response):
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = (
+            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), "
+            "microphone=(), payment=(), usb=()"
+        )
+        if request.is_secure:
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=31536000; includeSubDomains"
+            )
+        if request.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     return app

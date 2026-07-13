@@ -5,6 +5,7 @@ import {
   deleteAccount,
   deleteAccounts,
   importAccounts,
+  loadAccounts,
   parseImportText,
   updateBound,
 } from "../../mail_manager/static/js/app.js";
@@ -71,7 +72,9 @@ test("successful delete reloads authoritative metadata", async () => {
 
   await deleteAccount({ api, state, id: 7 });
 
-  expect(api.get).toHaveBeenCalledWith("/api/accounts");
+  expect(api.get).toHaveBeenCalledWith("/api/accounts", {
+    signal: expect.any(AbortSignal),
+  });
   expect(state.accounts.map((item) => item.id)).toEqual([8]);
 });
 
@@ -121,4 +124,31 @@ test("batch limits reject work before an API request", async () => {
   })).rejects.toThrow(/1–20/);
 
   expect(api.post).not.toHaveBeenCalled();
+});
+
+
+test("paste imports reject more than two MiB by encoded byte length", () => {
+  expect(() => parseImportText("a".repeat((2 * 1024 * 1024) + 1))).toThrow(/2 MiB/);
+});
+
+
+test("only the newest account load may replace metadata", async () => {
+  const state = createState([{ id: 1, email: "initial@example.com" }]);
+  const pending = [];
+  const api = {
+    get: vi.fn((_path, { signal }) => new Promise((resolve) => {
+      pending.push({ resolve, signal });
+    })),
+  };
+
+  const first = loadAccounts({ api, state });
+  const second = loadAccounts({ api, state });
+  expect(pending[0].signal.aborted).toBe(true);
+
+  pending[1].resolve([{ id: 2, email: "newest@example.com" }]);
+  await second;
+  pending[0].resolve([{ id: 3, email: "stale@example.com" }]);
+  await first;
+
+  expect(state.accounts.map((account) => account.email)).toEqual(["newest@example.com"]);
 });

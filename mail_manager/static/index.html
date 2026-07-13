@@ -19,7 +19,7 @@
       <p class="eyebrow">PRIVATE MAIL DESK</p>
       <h1 id="login-title">小苹果</h1>
       <p class="login-copy">集中查看邮箱状态，不让凭据停留在浏览器里。</p>
-      <form id="login-form" class="login-form">
+      <form id="login-form" class="login-form" method="post" action="/api/login">
         <label for="login-password">管理访问密码</label>
         <input id="login-password" name="password" type="password" autocomplete="current-password" required>
         <button class="button button-primary button-wide" type="submit">进入工作台</button>
@@ -176,4 +176,3 @@
   </dialog>
 </body>
 </html>
-

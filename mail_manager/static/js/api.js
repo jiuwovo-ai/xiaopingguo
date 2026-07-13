@@ -47,6 +47,11 @@ export class ApiClient extends EventTarget {
     this.csrfToken = csrfToken;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
+    this.controllers = new Set();
+  }
+
+  get activeRequestCount() {
+    return this.controllers.size;
   }
 
   setCsrfToken(token) {
@@ -55,6 +60,14 @@ export class ApiClient extends EventTarget {
 
   clearCsrfToken() {
     this.csrfToken = "";
+  }
+
+  abortAll() {
+    const active = [...this.controllers];
+    this.controllers.clear();
+    for (const controller of active) {
+      controller.abort();
+    }
   }
 
   get(path, options) {
@@ -73,10 +86,19 @@ export class ApiClient extends EventTarget {
     return this.request("DELETE", path, { ...options, body });
   }
 
-  async request(method, path, { body, responseType = "json" } = {}) {
+  async request(method, path, { body, responseType = "json", signal } = {}) {
     assertApiPath(path);
     const normalizedMethod = method.toUpperCase();
     const controller = new AbortController();
+    this.controllers.add(controller);
+    const abortFromCaller = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        signal.addEventListener("abort", abortFromCaller, { once: true });
+      }
+    }
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -104,6 +126,7 @@ export class ApiClient extends EventTarget {
       );
       if (!response.ok) {
         if (response.status === 401) {
+          this.abortAll();
           this.dispatchEvent(new Event("unauthorized"));
         }
         const message = payload && typeof payload === "object" && payload.error
@@ -119,9 +142,14 @@ export class ApiClient extends EventTarget {
       if (error instanceof ApiError) {
         throw error;
       }
+      if (controller.signal.aborted) {
+        throw new ApiError("request aborted", { code: "ABORTED" });
+      }
       throw new ApiError("network request failed", { code: "NETWORK_ERROR" });
     } finally {
       clearTimeout(timer);
+      this.controllers.delete(controller);
+      signal?.removeEventListener("abort", abortFromCaller);
     }
   }
 }

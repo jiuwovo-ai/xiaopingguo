@@ -20,6 +20,7 @@ async function readJavaScript() {
 test("published HTML contains no inline executable content", async () => {
   const html = await fs.readFile(path.join(STATIC_ROOT, "index.html"), "utf8");
 
+  expect(html).toMatch(/<form[^>]+id="login-form"[^>]+method="post"[^>]+action="\/api\/login"/i);
   expect(html).not.toMatch(/\son[a-z]+\s*=/i);
   expect(html).not.toMatch(/<script(?![^>]+\bsrc=)[^>]*>/i);
   expect(html).not.toMatch(/https?:\/\//i);

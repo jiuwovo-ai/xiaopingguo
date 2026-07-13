@@ -12,6 +12,7 @@ class FakeApi extends EventTarget {
     super();
     this.setCsrfToken = vi.fn();
     this.clearCsrfToken = vi.fn();
+    this.abortAll = vi.fn();
     this.get = vi.fn(async (path) => {
       if (path === "/api/check-auth") {
         return { authenticated: true, csrfToken: "csrf-value" };
@@ -155,4 +156,108 @@ test("a stale mailbox response cannot replace the newly selected folder", async 
   await Promise.resolve();
 
   expect(document.querySelector(".mail-subject")?.textContent).toBe("Junk result");
+});
+
+
+test("an oversized import file is rejected before file.text is called", async () => {
+  const api = await loadPage();
+  const readText = vi.fn();
+  Object.defineProperty(document.querySelector("#import-file"), "files", {
+    configurable: true,
+    value: [{ size: (2 * 1024 * 1024) + 1, text: readText }],
+  });
+
+  document.querySelector("#import-form").dispatchEvent(new Event("submit", {
+    bubbles: true,
+    cancelable: true,
+  }));
+  await Promise.resolve();
+
+  expect(readText).not.toHaveBeenCalled();
+  expect(document.querySelector("#app-status").textContent).toMatch(/2 MiB/);
+  expect(api.post).not.toHaveBeenCalledWith("/api/accounts/import", expect.anything());
+});
+
+
+test("logout prevents a deferred reveal from restoring secret DOM", async () => {
+  const api = await loadPage();
+  let resolveReveal;
+  api.post.mockImplementation((path) => {
+    if (path === "/api/accounts/7/reveal") {
+      return new Promise((resolve) => { resolveReveal = resolve; });
+    }
+    if (path === "/api/logout") {
+      return Promise.resolve({ authenticated: false });
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+
+  document.querySelector('[data-action="reveal"]').click();
+  await vi.waitFor(() => expect(resolveReveal).toBeTypeOf("function"));
+  document.querySelector("#logout-button").click();
+  resolveReveal({
+    email: "user@example.com",
+    password: "late-secret",
+    clientId: "client-id",
+    refreshToken: "late-refresh",
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(api.abortAll).toHaveBeenCalled();
+  expect(document.querySelector("#secret-password").textContent).toBe("");
+  expect(document.querySelector("#dashboard").hidden).toBe(true);
+});
+
+
+test("logout prevents deferred mail from rendering after session cleanup", async () => {
+  const api = await loadPage();
+  let resolveMail;
+  api.post.mockImplementation((path) => {
+    if (path === "/api/accounts/7/mail") {
+      return new Promise((resolve) => { resolveMail = resolve; });
+    }
+    if (path === "/api/logout") {
+      return Promise.resolve({ authenticated: false });
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+
+  document.querySelector('[data-action="mail"]').click();
+  await vi.waitFor(() => expect(resolveMail).toBeTypeOf("function"));
+  document.querySelector("#logout-button").click();
+  resolveMail([{ id: "late", subject: "Late mail", sender: "x@example.com", date: "now" }]);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(document.querySelector(".mail-subject")).toBeNull();
+  expect(document.querySelector("#mail-dialog").hasAttribute("open")).toBe(false);
+});
+
+
+test("closing the mail dialog invalidates a deferred verification code", async () => {
+  const api = await loadPage();
+  document.querySelector('[data-action="mail"]').click();
+  await vi.waitFor(() => {
+    expect(api.post).toHaveBeenCalledWith("/api/accounts/7/mail", {
+      folder: "inbox",
+      limit: 100,
+    });
+  });
+  let resolveCode;
+  api.post.mockImplementation((path) => {
+    if (path === "/api/accounts/7/verify-code") {
+      return new Promise((resolve) => { resolveCode = resolve; });
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+
+  document.querySelector("#verify-code").click();
+  await vi.waitFor(() => expect(resolveCode).toBeTypeOf("function"));
+  document.querySelector('[data-close-dialog="#mail-dialog"]').click();
+  resolveCode({ code: "999999" });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(document.querySelector("#app-status").textContent).not.toContain("999999");
 });

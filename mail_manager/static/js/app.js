@@ -12,6 +12,9 @@ import { createState } from "./state.js";
 const IMPORT_FIELDS = ["email", "password", "clientId", "refreshToken"];
 const IMPORT_LIMIT = 1000;
 const REVEAL_TTL_MS = 60_000;
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const STALE_RESULT = Symbol("stale-result");
+const accountLoads = new WeakMap();
 
 
 function validateImportRecord(record, lineNumber) {
@@ -33,7 +36,11 @@ function validateImportRecord(record, lineNumber) {
 
 
 export function parseImportText(source) {
-  const lines = String(source || "")
+  const text = String(source || "");
+  if (new TextEncoder().encode(text).byteLength > MAX_IMPORT_BYTES) {
+    throw new Error("导入内容不能超过 2 MiB");
+  }
+  const lines = text
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -71,9 +78,34 @@ export function parseImportText(source) {
 
 
 export async function loadAccounts({ api, state }) {
-  const accounts = await api.get("/api/accounts");
-  state.setAccounts(accounts);
-  return state.accounts;
+  const previous = accountLoads.get(state);
+  previous?.controller.abort();
+  const controller = new AbortController();
+  const version = (previous?.version || 0) + 1;
+  accountLoads.set(state, { controller, version });
+  try {
+    const accounts = await api.get("/api/accounts", { signal: controller.signal });
+    const current = accountLoads.get(state);
+    if (current?.version === version && !controller.signal.aborted) {
+      state.setAccounts(accounts);
+    }
+    return state.accounts;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return state.accounts;
+    }
+    throw error;
+  } finally {
+    if (accountLoads.get(state)?.version === version) {
+      accountLoads.delete(state);
+    }
+  }
+}
+
+
+export function cancelAccountLoads(state) {
+  accountLoads.get(state)?.controller.abort();
+  accountLoads.delete(state);
 }
 
 
@@ -170,6 +202,9 @@ export function bootstrap(doc = document, api = new ApiClient()) {
   let mailItemsPerPage = 20;
   let revealTimer = null;
   let mailRequestVersion = 0;
+  let revealRequestVersion = 0;
+  let verifyRequestVersion = 0;
+  let authEpoch = 0;
 
   const loginView = doc.querySelector("#login-view");
   const dashboard = doc.querySelector("#dashboard");
@@ -212,6 +247,36 @@ export function bootstrap(doc = document, api = new ApiClient()) {
       doc.querySelector(`#secret-${field}`).textContent = "";
     }
     delete revealDialog.dataset.accountId;
+  }
+
+  function closeAllDialogs() {
+    for (const dialog of doc.querySelectorAll("dialog")) {
+      closeDialog(dialog);
+    }
+  }
+
+  function invalidateSession() {
+    authEpoch += 1;
+    api.abortAll();
+    cancelAccountLoads(state);
+    mailRequestVersion += 1;
+    revealRequestVersion += 1;
+    verifyRequestVersion += 1;
+    activeAccountId = null;
+    mailMessages = [];
+    selectedIds.clear();
+    state.clearSecrets();
+    eraseReveal();
+    state.setAccounts([]);
+    importText.value = "";
+    importFile.value = "";
+    mailKeyword.value = "";
+    mailList.replaceChildren();
+    mailDetail.replaceChildren();
+    closeAllDialogs();
+    showAuthenticated(false);
+    renderAccounts();
+    return authEpoch;
   }
 
   function showAuthenticated(authenticated) {
@@ -263,13 +328,14 @@ export function bootstrap(doc = document, api = new ApiClient()) {
 
   async function refreshMail() {
     const requestVersion = ++mailRequestVersion;
+    const requestEpoch = authEpoch;
     const accountId = activeAccountId;
     const folder = activeFolder;
     const messages = await api.post(`/api/accounts/${accountId}/mail`, {
       folder,
       limit: 100,
     });
-    if (requestVersion !== mailRequestVersion) {
+    if (requestVersion !== mailRequestVersion || requestEpoch !== authEpoch) {
       return false;
     }
     mailMessages = messages;
@@ -278,13 +344,19 @@ export function bootstrap(doc = document, api = new ApiClient()) {
     return true;
   }
 
-  async function run(action, successMessage) {
+  async function run(action, successMessage, expectedEpoch = authEpoch) {
     try {
       setStatus(status, "正在处理…");
       const result = await action();
+      if (expectedEpoch !== authEpoch) {
+        return STALE_RESULT;
+      }
       setStatus(status, successMessage, "success");
       return result;
     } catch (error) {
+      if (expectedEpoch !== authEpoch) {
+        return STALE_RESULT;
+      }
       setStatus(status, errorMessage(error), "error");
       throw error;
     }
@@ -292,8 +364,12 @@ export function bootstrap(doc = document, api = new ApiClient()) {
 
   loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const loginEpoch = authEpoch;
     try {
       const result = await api.post("/api/login", { password: loginPassword.value });
+      if (loginEpoch !== authEpoch) {
+        return;
+      }
       api.setCsrfToken(result.csrfToken);
       loginPassword.value = "";
       showAuthenticated(true);
@@ -304,15 +380,15 @@ export function bootstrap(doc = document, api = new ApiClient()) {
   });
 
   doc.querySelector("#logout-button").addEventListener("click", async () => {
+    invalidateSession();
+    const logoutRequest = api.post("/api/logout", {});
+    api.clearCsrfToken();
     try {
-      await api.post("/api/logout", {});
-    } finally {
-      api.clearCsrfToken();
-      state.clearSecrets();
-      eraseReveal();
-      state.setAccounts([]);
-      selectedIds.clear();
-      showAuthenticated(false);
+      await logoutRequest;
+    } catch (error) {
+      if (error?.code !== "ABORTED") {
+        setStatus(status, errorMessage(error), "error");
+      }
     }
   });
 
@@ -373,10 +449,18 @@ export function bootstrap(doc = document, api = new ApiClient()) {
     }
     try {
       if (button.dataset.action === "reveal") {
+        const requestEpoch = authEpoch;
+        const requestVersion = ++revealRequestVersion;
         const credentials = await run(
           () => api.post(`/api/accounts/${id}/reveal`),
           "凭据将在 60 秒后清除",
+          requestEpoch,
         );
+        if (credentials === STALE_RESULT
+            || requestEpoch !== authEpoch
+            || requestVersion !== revealRequestVersion) {
+          return;
+        }
         state.setReveal(id, credentials);
         for (const field of IMPORT_FIELDS) {
           doc.querySelector(`#secret-${field}`).textContent = credentials[field];
@@ -393,6 +477,7 @@ export function bootstrap(doc = document, api = new ApiClient()) {
       } else if (button.dataset.action === "mail") {
         activeAccountId = id;
         activeFolder = "inbox";
+        verifyRequestVersion += 1;
         doc.querySelector("#mail-account").textContent = account.email;
         showDialog(mailDialog);
         await run(refreshMail, "邮件已载入");
@@ -420,6 +505,7 @@ export function bootstrap(doc = document, api = new ApiClient()) {
       }
       if (dialog === mailDialog) {
         mailRequestVersion += 1;
+        verifyRequestVersion += 1;
       }
       closeDialog(dialog);
     });
@@ -428,6 +514,9 @@ export function bootstrap(doc = document, api = new ApiClient()) {
     event.preventDefault();
     try {
       const file = importFile.files[0];
+      if (file && file.size > MAX_IMPORT_BYTES) {
+        throw new Error("导入文件不能超过 2 MiB");
+      }
       const source = file ? await file.text() : importText.value;
       const accounts = parseImportText(source);
       await run(() => importAccounts({ api, state, accounts }), `已导入 ${accounts.length} 个账号`);
@@ -493,6 +582,9 @@ export function bootstrap(doc = document, api = new ApiClient()) {
         () => api.post("/api/accounts/random-unbound", {}),
         "已随机选择未绑定账号",
       );
+      if (result === STALE_RESULT) {
+        return;
+      }
       setStatus(status, `随机账号：${result.email}`, "success");
     } catch {
       // The status region already contains the actionable API error.
@@ -547,13 +639,21 @@ export function bootstrap(doc = document, api = new ApiClient()) {
     renderMailPage();
   });
   doc.querySelector("#verify-code").addEventListener("click", async () => {
+    const requestEpoch = authEpoch;
+    const requestVersion = ++verifyRequestVersion;
     const keyword = mailKeyword.value.trim();
     const body = keyword ? { keyword, maxResults: 100 } : { maxResults: 100 };
     try {
       const result = await run(
         () => api.post(`/api/accounts/${activeAccountId}/verify-code`, body),
         "验证码已找到",
+        requestEpoch,
       );
+      if (result === STALE_RESULT
+          || requestEpoch !== authEpoch
+          || requestVersion !== verifyRequestVersion) {
+        return;
+      }
       setStatus(status, `验证码：${result.code}`, "success");
     } catch {
       // The status region already contains the actionable API error.
@@ -561,16 +661,18 @@ export function bootstrap(doc = document, api = new ApiClient()) {
   });
 
   api.addEventListener("unauthorized", () => {
+    invalidateSession();
     api.clearCsrfToken();
-    state.clearSecrets();
-    eraseReveal();
-    showAuthenticated(false);
     setStatus(status, "会话已失效，请重新登录", "error");
   });
 
   (async () => {
+    const checkEpoch = authEpoch;
     try {
       const auth = await api.get("/api/check-auth");
+      if (checkEpoch !== authEpoch) {
+        return;
+      }
       if (!auth.authenticated) {
         showAuthenticated(false);
         return;
