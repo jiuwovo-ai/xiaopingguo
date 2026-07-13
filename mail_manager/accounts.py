@@ -1,9 +1,19 @@
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from datetime import UTC, datetime
 import json
+import sys
 from typing import Protocol
 
-from flask import Blueprint, Flask, Response, current_app, jsonify, request
+from flask import (
+    Blueprint,
+    Flask,
+    Response,
+    current_app,
+    jsonify,
+    request,
+    stream_with_context,
+)
 
 from mail_manager import db
 from mail_manager.crypto import CredentialCipher
@@ -31,6 +41,10 @@ class AccountNotFound(LookupError):
     pass
 
 
+class ExportLimitError(ValueError):
+    pass
+
+
 class AccountRepository(Protocol):
     def list_accounts(self) -> list[AccountMetadata]: ...
 
@@ -38,10 +52,8 @@ class AccountRepository(Protocol):
 
     def get_credentials(self, account_id: int) -> EncryptedCredentials | None: ...
 
-    def count_accounts(self) -> int: ...
-
     def iter_encrypted_credentials(
-        self, batch_size: int = EXPORT_BATCH_SIZE
+        self, limit: int, batch_size: int = EXPORT_BATCH_SIZE
     ) -> Iterator[EncryptedCredentials]: ...
 
     def update_flags(
@@ -53,12 +65,35 @@ class AccountRepository(Protocol):
     def delete_accounts(self, account_ids: Sequence[int]) -> bool: ...
 
 
+class _DecryptingCredentialIterator:
+    def __init__(
+        self,
+        encrypted: Iterator[EncryptedCredentials],
+        decrypt: Callable[[EncryptedCredentials], RevealedCredentials],
+    ):
+        self._encrypted = encrypted
+        self._decrypt = decrypt
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> RevealedCredentials:
+        return self._decrypt(next(self._encrypted))
+
+    def close(self) -> None:
+        close = getattr(self._encrypted, "close", None)
+        if close is not None:
+            close()
+
+
 class PostgresAccountRepository:
-    def __init__(self, connection: object | Callable[[], object] = db.get_db):
+    def __init__(self, connection: object | Callable[[], object] | None = None):
         self._connection_source = connection
 
     def _connection(self):
         source = self._connection_source
+        if source is None:
+            return db.get_db()
         return source() if callable(source) else source
 
     def list_accounts(self) -> list[AccountMetadata]:
@@ -118,29 +153,53 @@ class PostgresAccountRepository:
             ).fetchone()
         return None if row is None else EncryptedCredentials(*row)
 
-    def count_accounts(self) -> int:
-        with db.transaction(self._connection()) as connection:
-            row = connection.execute("SELECT COUNT(*) FROM accounts").fetchone()
-        if row is None:
-            raise RuntimeError("failed to count accounts")
-        return row[0]
-
     def iter_encrypted_credentials(
-        self, batch_size: int = EXPORT_BATCH_SIZE
+        self, limit: int, batch_size: int = EXPORT_BATCH_SIZE
     ) -> Iterator[EncryptedCredentials]:
-        with db.transaction(self._connection()) as connection:
-            with connection.cursor(name="account_export") as cursor:
-                cursor.execute(
-                    """
-                    SELECT email, password_ciphertext, client_id,
-                           refresh_token_ciphertext
-                    FROM accounts
-                    ORDER BY id
-                    """
-                )
+        stack = ExitStack()
+        try:
+            connection = stack.enter_context(db.transaction(self._connection()))
+            cursor = stack.enter_context(connection.cursor(name="account_export"))
+            cursor.execute(
+                """
+                SELECT email, password_ciphertext, client_id,
+                       refresh_token_ciphertext,
+                       COUNT(*) OVER() AS total_count
+                FROM accounts
+                ORDER BY id
+                LIMIT %s
+                """,
+                (limit + 1,),
+            )
+            first = cursor.fetchone()
+            if first is not None and first[4] > limit:
+                raise ExportLimitError
+        except BaseException:
+            stack.__exit__(*sys.exc_info())
+            raise
+
+        if first is None:
+            stack.close()
+            return iter(())
+
+        def generate() -> Iterator[EncryptedCredentials]:
+            error_info = (None, None, None)
+            try:
+                # Prime cleanup before returning without exposing a data item.
+                yield
+                yield EncryptedCredentials(*first[:4])
                 while rows := cursor.fetchmany(batch_size):
                     for row in rows:
-                        yield EncryptedCredentials(*row)
+                        yield EncryptedCredentials(*row[:4])
+            except BaseException:
+                error_info = sys.exc_info()
+                raise
+            finally:
+                stack.__exit__(*error_info)
+
+        records = generate()
+        next(records)
+        return records
 
     def update_flags(
         self, account_id: int, changes: Mapping[str, bool], now: datetime
@@ -230,14 +289,8 @@ class AccountsService:
     def export(
         self, limit: int, batch_size: int = EXPORT_BATCH_SIZE
     ) -> Iterator[RevealedCredentials]:
-        if self._repository.count_accounts() > limit:
-            raise InvalidAccountPayload(too_large=True)
-
-        def decrypt_credentials() -> Iterator[RevealedCredentials]:
-            for credentials in self._repository.iter_encrypted_credentials(batch_size):
-                yield self._decrypt(credentials)
-
-        return decrypt_credentials()
+        encrypted = self._repository.iter_encrypted_credentials(limit, batch_size)
+        return _DecryptingCredentialIterator(encrypted, self._decrypt)
 
     def update_bound(self, account_id: int, payload: object) -> AccountMetadata:
         if (
@@ -406,28 +459,32 @@ def reveal_account(account_id: int):
 def export_accounts():
     try:
         credentials = _service().export(current_app.config["EXPORT_LIMIT"])
-    except InvalidAccountPayload as error:
-        return _invalid_payload_response(error)
+    except ExportLimitError:
+        return jsonify(error="request too large"), 413
 
     def generate_lines():
-        # Start the WSGI response without forcing the first credential read.
-        yield ""
-        for record in credentials:
-            yield (
-                json.dumps(
-                    {
-                        "email": record.email,
-                        "password": record.password,
-                        "clientId": record.client_id,
-                        "refreshToken": record.refresh_token,
-                    },
-                    ensure_ascii=False,
+        try:
+            # Start the WSGI response without forcing the first credential read.
+            yield ""
+            for record in credentials:
+                yield (
+                    json.dumps(
+                        {
+                            "email": record.email,
+                            "password": record.password,
+                            "clientId": record.client_id,
+                            "refreshToken": record.refresh_token,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
+        finally:
+            credentials.close()
 
     response = Response(
-        generate_lines(), content_type="application/x-ndjson; charset=utf-8"
+        stream_with_context(generate_lines()),
+        content_type="application/x-ndjson; charset=utf-8",
     )
     response.headers["Content-Disposition"] = "attachment; filename=accounts.jsonl"
     response.headers["Cache-Control"] = "no-store"

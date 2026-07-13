@@ -3,9 +3,14 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from flask import g
 
-from mail_manager import create_app
-from mail_manager.accounts import AccountsService, PostgresAccountRepository
+from mail_manager import create_app, db
+from mail_manager.accounts import (
+    AccountsService,
+    ExportLimitError,
+    PostgresAccountRepository,
+)
 from mail_manager.config import Settings
 from tests.fakes import (
     FakeAccountRepository,
@@ -326,7 +331,7 @@ def test_export_is_lazy_streamed_ndjson_and_decrypts_one_record_at_a_time(
         "attachment; filename=accounts.jsonl"
     )
     assert response.headers["Cache-Control"] == "no-store"
-    assert repository.export_events == ["count"]
+    assert repository.export_events == [("preflight", 10000, 100)]
     assert cipher.decrypt_calls == []
 
     chunks = iter(response.response)
@@ -338,7 +343,10 @@ def test_export_is_lazy_streamed_ndjson_and_decrypts_one_record_at_a_time(
         "clientId": "client-one",
         "refreshToken": "token-one",
     }
-    assert repository.export_events == ["count", ("iterate", 100), ("yield", 1)]
+    assert repository.export_events == [
+        ("preflight", 10000, 100),
+        ("yield", 1),
+    ]
     assert cipher.decrypt_calls == ["password-one-ciphertext", "token-one-ciphertext"]
 
     second = json.loads(next(chunks))
@@ -387,8 +395,61 @@ def test_export_over_limit_returns_413_without_starting_decryption(account_app):
     response = client.post("/api/accounts/export", headers=headers)
 
     assert response.status_code == 413
-    assert repository.export_events == ["count"]
+    assert repository.export_events == [("preflight", 1, 100)]
     assert cipher.decrypt_calls == []
+
+
+def test_export_stream_keeps_request_context_for_default_repository(
+    monkeypatch,
+):
+    cipher = FakeCredentialCipher()
+    cipher.add("password-ciphertext", "password")
+    cipher.add("token-ciphertext", "token")
+    connection = RecordingConnection(
+        cursor_rows=[
+            (
+                "person@example.test",
+                "password-ciphertext",
+                "client-id",
+                "token-ciphertext",
+                1,
+            )
+        ]
+    )
+    context_events = []
+
+    def get_db_spy():
+        context_events.append(("get-db", g.get("db") is None))
+        g.db = connection
+        return connection
+
+    def fetch_spy():
+        context_events.append(("fetch", g.db is connection))
+
+    connection.cursor_fetch_hook = fetch_spy
+    monkeypatch.setattr(db, "get_db", get_db_spy)
+    monkeypatch.setattr(db, "connect_database", lambda _url: connection)
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+            "CREDENTIAL_CIPHER": cipher,
+        },
+        settings=Settings.from_mapping(VALID_MAPPING),
+    )
+    client = app.test_client()
+    headers = _login_headers(client)
+
+    response = client.post("/api/accounts/export", headers=headers, buffered=False)
+    chunks = iter(response.response)
+    assert next(chunks) == b""
+    record = json.loads(next(chunks))
+    response.close()
+
+    assert record["email"] == "person@example.test"
+    assert context_events[0][0] == "get-db"
+    assert all(active for _, active in context_events)
 
 
 def test_patch_allows_only_boolean_bound(account_app):
@@ -591,30 +652,84 @@ def test_postgres_import_rolls_back_all_rows_on_second_failure():
     assert connection.rollbacks == 1
 
 
-def test_postgres_export_counts_then_streams_with_named_cursor_and_fetchmany():
+def test_postgres_export_preflights_and_streams_in_one_named_cursor_snapshot():
     encrypted_rows = [
-        ("one@example.test", "password-one", "client-one", "token-one"),
-        ("two@example.test", "password-two", "client-two", "token-two"),
+        ("one@example.test", "password-one", "client-one", "token-one", 2),
+        ("two@example.test", "password-two", "client-two", "token-two", 2),
     ]
-    connection = RecordingConnection(rows=[(2,)], cursor_rows=encrypted_rows)
+    connection = RecordingConnection(cursor_rows=encrypted_rows)
     repository = PostgresAccountRepository(connection)
 
-    assert repository.count_accounts() == 2
-    records = repository.iter_encrypted_credentials(batch_size=1)
-    assert connection.cursors == []
+    records = repository.iter_encrypted_credentials(limit=10, batch_size=1)
+    assert len(connection.cursors) == 1
+    cursor = connection.cursors[0]
+    assert cursor.fetchone_calls == 1
+    statement, parameters = cursor.executed[0]
+    normalized = " ".join(statement.lower().split())
+    assert "count(*) over() as total_count" in normalized
+    assert "limit %s" in normalized
+    assert parameters == (11,)
+    assert connection.executed == []
 
     first = next(records)
     assert first.email == "one@example.test"
-    cursor = connection.cursors[0]
     assert cursor.name is not None
-    assert cursor.fetchmany_calls == [1]
-    assert cursor.executed[0][1] is None
+    assert cursor.fetchmany_calls == []
     assert "password-one" not in cursor.executed[0][0]
 
     assert [record.email for record in records] == ["two@example.test"]
-    assert cursor.fetchmany_calls == [1, 1, 1]
+    assert cursor.fetchmany_calls == [1, 1]
     assert cursor.closed is True
-    assert connection.commits == 2
+    assert connection.commits == 1
+    assert connection.rollbacks == 0
+
+
+def test_postgres_export_limit_failure_rolls_back_before_returning_stream():
+    connection = RecordingConnection(
+        cursor_rows=[("one@example.test", "password-one", "client-one", "token-one", 2)]
+    )
+    repository = PostgresAccountRepository(connection)
+
+    with pytest.raises(ExportLimitError):
+        repository.iter_encrypted_credentials(limit=1)
+
+    cursor = connection.cursors[0]
+    assert cursor.executed[0][1] == (2,)
+    assert cursor.closed is True
+    assert cursor.fetchmany_calls == []
+    assert connection.commits == 0
+    assert connection.rollbacks == 1
+
+
+def test_postgres_export_client_disconnect_closes_cursor_and_transaction():
+    connection = RecordingConnection(
+        cursor_rows=[
+            ("one@example.test", "password-one", "client-one", "token-one", 2),
+            ("two@example.test", "password-two", "client-two", "token-two", 2),
+        ]
+    )
+    records = PostgresAccountRepository(connection).iter_encrypted_credentials(limit=10)
+
+    assert next(records).email == "one@example.test"
+    records.close()
+
+    assert connection.cursors[0].closed is True
+    assert connection.commits == 0
+    assert connection.rollbacks == 1
+
+
+def test_service_export_close_before_first_record_releases_preflight_cursor():
+    connection = RecordingConnection(
+        cursor_rows=[("one@example.test", "password-one", "client-one", "token-one", 1)]
+    )
+    repository = PostgresAccountRepository(connection)
+    records = AccountsService(repository, FakeCredentialCipher()).export(limit=10)
+
+    records.close()
+
+    assert connection.cursors[0].closed is True
+    assert connection.commits == 0
+    assert connection.rollbacks == 1
 
 
 def test_postgres_credentials_patch_and_deletes_are_parameterized():

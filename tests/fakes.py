@@ -180,15 +180,19 @@ class FakeAccountRepository:
     def get_credentials(self, account_id):
         return self.accounts.get(account_id)
 
-    def count_accounts(self):
-        self.export_events.append("count")
-        return len(self.accounts)
+    def iter_encrypted_credentials(self, limit, batch_size=100):
+        self.export_events.append(("preflight", limit, batch_size))
+        if len(self.accounts) > limit:
+            from mail_manager.accounts import ExportLimitError
 
-    def iter_encrypted_credentials(self, batch_size=100):
-        self.export_events.append(("iterate", batch_size))
-        for account in sorted(self.accounts.values(), key=lambda item: item.id):
-            self.export_events.append(("yield", account.id))
-            yield account
+            raise ExportLimitError
+
+        def generate():
+            for account in sorted(self.accounts.values(), key=lambda item: item.id):
+                self.export_events.append(("yield", account.id))
+                yield account
+
+        return generate()
 
     def update_flags(self, account_id, changes, now):
         account = self.accounts.get(account_id)
@@ -262,7 +266,9 @@ class RecordingConnection:
         self.cursors = []
         self.commits = 0
         self.rollbacks = 0
+        self.closes = 0
         self.fail_at = fail_at
+        self.cursor_fetch_hook = None
 
     def execute(self, statement, parameters=None):
         self.executed.append((statement, parameters))
@@ -281,6 +287,9 @@ class RecordingConnection:
     def rollback(self):
         self.rollbacks += 1
 
+    def close(self):
+        self.closes += 1
+
 
 class RecordingServerCursor:
     def __init__(self, connection, name):
@@ -288,6 +297,7 @@ class RecordingServerCursor:
         self.name = name
         self.executed = []
         self.fetchmany_calls = []
+        self.fetchone_calls = 0
         self.closed = False
 
     def __enter__(self):
@@ -300,7 +310,17 @@ class RecordingServerCursor:
         self.executed.append((statement, parameters))
 
     def fetchmany(self, size):
+        if self.connection.cursor_fetch_hook is not None:
+            self.connection.cursor_fetch_hook()
         self.fetchmany_calls.append(size)
         rows = self.connection.cursor_rows[:size]
         del self.connection.cursor_rows[:size]
         return rows
+
+    def fetchone(self):
+        if self.connection.cursor_fetch_hook is not None:
+            self.connection.cursor_fetch_hook()
+        self.fetchone_calls += 1
+        if not self.connection.cursor_rows:
+            return None
+        return self.connection.cursor_rows.pop(0)
