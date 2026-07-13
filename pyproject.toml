@@ -47,6 +47,7 @@ markers = [
 
 [tool.setuptools]
 packages = ["mail_manager"]
+include-package-data = false
 
 [tool.setuptools.package-data]
 mail_manager = ["schema.sql", "static/**"]
