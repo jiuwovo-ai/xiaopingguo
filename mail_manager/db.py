@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from importlib import resources
 
@@ -26,11 +26,22 @@ def close_db(error: BaseException | None = None) -> None:
     if connection is None:
         return
 
+    if error is not None:
+        _run_cleanup(connection.rollback, "database rollback", error)
+    _run_cleanup(connection.close, "database close", error)
+
+
+def _run_cleanup(
+    operation: Callable[[], object],
+    description: str,
+    primary_error: BaseException | None,
+) -> None:
     try:
-        if error is not None:
-            connection.rollback()
-    finally:
-        connection.close()
+        operation()
+    except BaseException as cleanup_error:
+        if primary_error is None:
+            raise
+        primary_error.add_note(f"{description} failed: {cleanup_error!r}")
 
 
 @contextmanager
@@ -38,14 +49,14 @@ def transaction(connection: Connection | None = None) -> Iterator[Connection]:
     active_connection = connection if connection is not None else get_db()
     try:
         yield active_connection
-    except BaseException:
-        active_connection.rollback()
+    except BaseException as error:
+        _run_cleanup(active_connection.rollback, "database rollback", error)
         raise
 
     try:
         active_connection.commit()
-    except BaseException:
-        active_connection.rollback()
+    except BaseException as error:
+        _run_cleanup(active_connection.rollback, "database rollback", error)
         raise
 
 
@@ -65,11 +76,15 @@ def execute_schema(connection: Connection, sql: str) -> None:
 @with_appcontext
 def init_db_command() -> None:
     connection = connect_database(current_app.config["DATABASE_URL"])
+    primary_error = None
     try:
         with transaction(connection):
             execute_schema(connection, read_schema())
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        connection.close()
+        _run_cleanup(connection.close, "database close", primary_error)
     click.echo("Initialized the database.")
 
 

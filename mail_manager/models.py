@@ -21,7 +21,7 @@ class RevealedCredentials:
     email: str
     password: str = field(repr=False)
     client_id: str
-    refresh_token: str | None = field(repr=False)
+    refresh_token: str = field(repr=False)
 
 
 @dataclass(frozen=True)

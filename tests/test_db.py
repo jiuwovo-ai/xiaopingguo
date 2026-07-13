@@ -1,6 +1,7 @@
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 import re
+from typing import get_type_hints
 
 import pytest
 
@@ -25,8 +26,18 @@ VALID_MAPPING = {
 
 
 class FakeConnection:
-    def __init__(self, *, execute_error=None):
+    def __init__(
+        self,
+        *,
+        execute_error=None,
+        commit_error=None,
+        rollback_error=None,
+        close_error=None,
+    ):
         self.execute_error = execute_error
+        self.commit_error = commit_error
+        self.rollback_error = rollback_error
+        self.close_error = close_error
         self.executed = []
         self.commits = 0
         self.rollbacks = 0
@@ -39,12 +50,18 @@ class FakeConnection:
 
     def commit(self):
         self.commits += 1
+        if self.commit_error is not None:
+            raise self.commit_error
 
     def rollback(self):
         self.rollbacks += 1
+        if self.rollback_error is not None:
+            raise self.rollback_error
 
     def close(self):
         self.closes += 1
+        if self.close_error is not None:
+            raise self.close_error
 
 
 def _make_app():
@@ -102,7 +119,7 @@ def test_domain_models_are_frozen_value_objects():
         email=account.email,
         password="secret",
         client_id="client-id",
-        refresh_token=None,
+        refresh_token="refresh-token",
     )
     message = MailMessage(
         id="message-id",
@@ -113,6 +130,8 @@ def test_domain_models_are_frozen_value_objects():
     )
 
     assert credentials.email == account.email
+    assert credentials.refresh_token == "refresh-token"
+    assert get_type_hints(RevealedCredentials)["refresh_token"] is str
     assert message.received_at == timestamp
     assert issubclass(MailManagerError, Exception)
     with pytest.raises(FrozenInstanceError):
@@ -147,6 +166,41 @@ def test_transaction_rolls_back_on_failure():
 
     assert connection.commits == 0
     assert connection.rollbacks == 1
+
+
+def test_transaction_preserves_body_error_when_rollback_fails():
+    rollback_error = RuntimeError("rollback cleanup failed")
+    connection = FakeConnection(rollback_error=rollback_error)
+    body_error = ValueError("transaction body failed")
+
+    with pytest.raises(ValueError) as raised:
+        with db.transaction(connection):
+            raise body_error
+
+    assert raised.value is body_error
+    assert any(
+        "rollback" in note and "rollback cleanup failed" in note
+        for note in raised.value.__notes__
+    )
+
+
+def test_transaction_preserves_commit_error_when_rollback_fails():
+    commit_error = RuntimeError("commit failed")
+    rollback_error = RuntimeError("rollback cleanup failed")
+    connection = FakeConnection(
+        commit_error=commit_error,
+        rollback_error=rollback_error,
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        with db.transaction(connection):
+            pass
+
+    assert raised.value is commit_error
+    assert any(
+        "rollback" in note and "rollback cleanup failed" in note
+        for note in raised.value.__notes__
+    )
 
 
 def test_execute_schema_executes_statement():
@@ -199,6 +253,46 @@ def test_teardown_rolls_back_and_closes_after_exception(monkeypatch):
             raise RuntimeError("request failed")
 
     assert connection.rollbacks == 1
+    assert connection.closes == 1
+
+
+def test_close_db_preserves_request_error_and_notes_cleanup_failures(monkeypatch):
+    app = _make_app()
+    connection = FakeConnection(
+        rollback_error=RuntimeError("rollback cleanup failed"),
+        close_error=RuntimeError("close cleanup failed"),
+    )
+    request_error = ValueError("request failed")
+    monkeypatch.setattr(db, "connect_database", lambda _url: connection)
+
+    with app.app_context():
+        db.get_db()
+        db.close_db(request_error)
+
+    assert connection.rollbacks == 1
+    assert connection.closes == 1
+    assert any(
+        "rollback" in note and "rollback cleanup failed" in note
+        for note in request_error.__notes__
+    )
+    assert any(
+        "close" in note and "close cleanup failed" in note
+        for note in request_error.__notes__
+    )
+
+
+def test_close_db_propagates_close_failure_without_request_error(monkeypatch):
+    app = _make_app()
+    close_error = RuntimeError("close cleanup failed")
+    connection = FakeConnection(close_error=close_error)
+    monkeypatch.setattr(db, "connect_database", lambda _url: connection)
+
+    with app.app_context():
+        db.get_db()
+        with pytest.raises(RuntimeError) as raised:
+            db.close_db()
+
+    assert raised.value is close_error
     assert connection.closes == 1
 
 
