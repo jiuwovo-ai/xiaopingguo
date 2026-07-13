@@ -1,11 +1,34 @@
+from copy import deepcopy
 from pathlib import Path
 import re
 
+import pytest
 import yaml
 
 
+class _GitHubActionsLoader(yaml.SafeLoader):
+    """Safe YAML loader with YAML 1.2 boolean semantics."""
+
+
+_BOOL_TAG = "tag:yaml.org,2002:bool"
+_GitHubActionsLoader.yaml_implicit_resolvers = {
+    first_character: [
+        resolver for resolver in resolvers if resolver[0] != _BOOL_TAG
+    ]
+    for first_character, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_GitHubActionsLoader.add_implicit_resolver(
+    _BOOL_TAG,
+    re.compile(r"^(?:true|false)$", re.IGNORECASE),
+    list("tTfF"),
+)
+
+
 def _load_yaml(path: str) -> dict:
-    parsed = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    parsed = yaml.load(
+        Path(path).read_text(encoding="utf-8"),
+        Loader=_GitHubActionsLoader,
+    )
     assert isinstance(parsed, dict)
     return parsed
 
@@ -16,6 +39,75 @@ def _named_steps(job: dict) -> dict[str, dict]:
     named = {step["name"]: step for step in steps}
     assert len(named) == len(steps)
     return named
+
+
+def _validate_required_conditions(workflow: dict) -> None:
+    triggers = workflow.get("on")
+    assert isinstance(triggers, dict)
+    for name in ("push", "pull_request", "workflow_dispatch"):
+        assert name in triggers
+        configuration = triggers[name]
+        assert configuration is None or isinstance(configuration, dict)
+
+    jobs = workflow["jobs"]
+    for name in ("python-unit", "postgres-integration", "frontend", "secrets"):
+        job = jobs[name]
+        assert "if" not in job
+        for step in job["steps"]:
+            if name == "python-unit" and step["name"] == "Audit Python dependencies":
+                assert step.get("if") == "matrix.python-version == '3.13'"
+            else:
+                assert "if" not in step
+
+
+def test_github_actions_loader_preserves_on_and_required_triggers():
+    workflow = _load_yaml(".github/workflows/ci.yml")
+
+    assert "on" in workflow
+    assert set(workflow["on"]) >= {"push", "pull_request", "workflow_dispatch"}
+    assert True not in workflow
+
+
+def test_required_jobs_and_steps_have_no_bypass_conditions():
+    _validate_required_conditions(_load_yaml(".github/workflows/ci.yml"))
+
+
+def test_condition_validator_rejects_in_memory_job_bypass():
+    workflow = deepcopy(_load_yaml(".github/workflows/ci.yml"))
+    workflow["jobs"]["frontend"]["if"] = False
+
+    with pytest.raises(AssertionError):
+        _validate_required_conditions(workflow)
+
+
+def test_condition_validator_rejects_in_memory_step_bypass():
+    workflow = deepcopy(_load_yaml(".github/workflows/ci.yml"))
+    steps = _named_steps(workflow["jobs"]["python-unit"])
+    steps["Run unit tests"]["if"] = False
+
+    with pytest.raises(AssertionError):
+        _validate_required_conditions(workflow)
+
+
+def test_condition_validator_rejects_disabled_required_trigger():
+    workflow = deepcopy(_load_yaml(".github/workflows/ci.yml"))
+    workflow["on"] = {
+        "push": False,
+        "pull_request": None,
+        "workflow_dispatch": None,
+    }
+
+    with pytest.raises(AssertionError):
+        _validate_required_conditions(workflow)
+
+
+def test_condition_validator_rejects_wrong_python_audit_condition():
+    workflow = deepcopy(_load_yaml(".github/workflows/ci.yml"))
+    steps = _named_steps(workflow["jobs"]["python-unit"])
+    steps["Audit Python dependencies"]["if"] = "always()"
+
+    with pytest.raises(AssertionError):
+        _validate_required_conditions(workflow)
 
 
 def test_ci_covers_supported_python_node_and_postgres_versions():
