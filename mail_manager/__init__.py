@@ -50,6 +50,7 @@ def create_app(
         SESSION_COOKIE_SECURE=runtime_settings.cookie_secure,
         MAX_CONTENT_LENGTH=runtime_settings.max_content_length,
         IMPORT_LIMIT=runtime_settings.import_limit,
+        EXPORT_LIMIT=runtime_settings.export_limit,
         BOUND_CHECK_LIMIT=runtime_settings.bound_check_limit,
         MAIL_LIMIT=runtime_settings.mail_limit,
         TRUST_PROXY=runtime_settings.trust_proxy,

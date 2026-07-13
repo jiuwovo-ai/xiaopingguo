@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -308,22 +309,86 @@ def test_reveal_unknown_account_returns_404(account_app):
     assert response.status_code == 404
 
 
-def test_export_is_utf8_attachment_and_disables_caching(account_app):
-    app, _, _ = account_app
+def test_export_is_lazy_streamed_ndjson_and_decrypts_one_record_at_a_time(
+    account_app,
+):
+    app, repository, cipher = account_app
     client = app.test_client()
     headers = _login_headers(client)
 
     response = client.post("/api/accounts/export", headers=headers)
 
     assert response.status_code == 200
-    assert response.get_data(as_text=True) == (
-        "first@example.test----password-one----client-one----token-one\n"
-        "second@example.test----password-two----client-two----token-two\n"
-    )
-    assert response.mimetype == "text/plain"
+    assert response.is_streamed is True
+    assert response.mimetype == "application/x-ndjson"
     assert response.mimetype_params["charset"].lower() == "utf-8"
-    assert "attachment" in response.headers["Content-Disposition"]
+    assert response.headers["Content-Disposition"] == (
+        "attachment; filename=accounts.jsonl"
+    )
     assert response.headers["Cache-Control"] == "no-store"
+    assert repository.export_events == ["count"]
+    assert cipher.decrypt_calls == []
+
+    chunks = iter(response.response)
+    assert next(chunks) == b""
+    first = json.loads(next(chunks))
+    assert first == {
+        "email": "first@example.test",
+        "password": "password-one",
+        "clientId": "client-one",
+        "refreshToken": "token-one",
+    }
+    assert repository.export_events == ["count", ("iterate", 100), ("yield", 1)]
+    assert cipher.decrypt_calls == ["password-one-ciphertext", "token-one-ciphertext"]
+
+    second = json.loads(next(chunks))
+    assert second["email"] == "second@example.test"
+    assert repository.export_events[-1] == ("yield", 2)
+    assert cipher.decrypt_calls[-2:] == [
+        "password-two-ciphertext",
+        "token-two-ciphertext",
+    ]
+    with pytest.raises(StopIteration):
+        next(chunks)
+
+
+def test_export_ndjson_round_trips_delimiters_newlines_unicode_and_formulas(
+    account_app,
+):
+    app, repository, cipher = account_app
+    dangerous = {
+        "email": "=email\r\n----雪@example.test",
+        "password": "+password\n----\rsecret",
+        "clientId": "-client\r----\nvalue",
+        "refreshToken": "@token\r\n----雪",
+    }
+    repository.accounts[1].email = dangerous["email"]
+    repository.accounts[1].client_id = dangerous["clientId"]
+    del repository.accounts[2]
+    cipher.add("password-one-ciphertext", dangerous["password"])
+    cipher.add("token-one-ciphertext", dangerous["refreshToken"])
+    client = app.test_client()
+    headers = _login_headers(client)
+
+    response = client.post("/api/accounts/export", headers=headers)
+    records = [
+        json.loads(line) for line in response.get_data(as_text=True).splitlines()
+    ]
+
+    assert records == [dangerous]
+
+
+def test_export_over_limit_returns_413_without_starting_decryption(account_app):
+    app, repository, cipher = account_app
+    app.config["EXPORT_LIMIT"] = 1
+    client = app.test_client()
+    headers = _login_headers(client)
+
+    response = client.post("/api/accounts/export", headers=headers)
+
+    assert response.status_code == 413
+    assert repository.export_events == ["count"]
+    assert cipher.decrypt_calls == []
 
 
 def test_patch_allows_only_boolean_bound(account_app):
@@ -524,6 +589,32 @@ def test_postgres_import_rolls_back_all_rows_on_second_failure():
 
     assert connection.commits == 0
     assert connection.rollbacks == 1
+
+
+def test_postgres_export_counts_then_streams_with_named_cursor_and_fetchmany():
+    encrypted_rows = [
+        ("one@example.test", "password-one", "client-one", "token-one"),
+        ("two@example.test", "password-two", "client-two", "token-two"),
+    ]
+    connection = RecordingConnection(rows=[(2,)], cursor_rows=encrypted_rows)
+    repository = PostgresAccountRepository(connection)
+
+    assert repository.count_accounts() == 2
+    records = repository.iter_encrypted_credentials(batch_size=1)
+    assert connection.cursors == []
+
+    first = next(records)
+    assert first.email == "one@example.test"
+    cursor = connection.cursors[0]
+    assert cursor.name is not None
+    assert cursor.fetchmany_calls == [1]
+    assert cursor.executed[0][1] is None
+    assert "password-one" not in cursor.executed[0][0]
+
+    assert [record.email for record in records] == ["two@example.test"]
+    assert cursor.fetchmany_calls == [1, 1, 1]
+    assert cursor.closed is True
+    assert connection.commits == 2
 
 
 def test_postgres_credentials_patch_and_deletes_are_parameterized():

@@ -30,6 +30,7 @@ class Settings:
     cookie_secure: bool = True
     max_content_length: int = 2 * 1024 * 1024
     import_limit: int = 1000
+    export_limit: int = 10000
     bound_check_limit: int = 20
     mail_limit: int = 100
     trust_proxy: bool = False
@@ -78,6 +79,9 @@ class Settings:
             ),
             import_limit=_read_positive_int(
                 mapping, "import_limit", "IMPORT_LIMIT", 1000
+            ),
+            export_limit=_read_positive_int(
+                mapping, "export_limit", "EXPORT_LIMIT", 10000
             ),
             bound_check_limit=_read_positive_int(
                 mapping, "bound_check_limit", "BOUND_CHECK_LIMIT", 20
@@ -133,7 +137,10 @@ def _validate_public_origin(value: str) -> None:
 
 
 def _mapping_value(
-    mapping: Mapping[str, object], field_name: str, environment_name: str, default: object
+    mapping: Mapping[str, object],
+    field_name: str,
+    environment_name: str,
+    default: object,
 ) -> object:
     if field_name in mapping:
         return mapping[field_name]
@@ -170,9 +177,7 @@ def _read_positive_int(
     try:
         parsed = int(value)
     except (TypeError, ValueError):
-        raise ValueError(
-            f"{environment_name} must be a positive integer"
-        ) from None
+        raise ValueError(f"{environment_name} must be a positive integer") from None
     if parsed <= 0:
         raise ValueError(f"{environment_name} must be a positive integer")
     return parsed
@@ -210,7 +215,5 @@ def _read_trusted_proxy_cidrs(
                 raise ValueError
             networks.append(ip_network(entry.strip()))
     except ValueError:
-        raise ValueError(
-            "TRUSTED_PROXY_CIDRS must contain valid IP networks"
-        ) from None
+        raise ValueError("TRUSTED_PROXY_CIDRS must contain valid IP networks") from None
     return tuple(networks)

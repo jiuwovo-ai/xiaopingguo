@@ -122,6 +122,7 @@ class FakeAccountRepository:
         self.accounts = {account.id: account for account in accounts}
         self.import_calls = []
         self.fail_import_at = None
+        self.export_events = []
 
     def list_accounts(self):
         return [
@@ -179,8 +180,15 @@ class FakeAccountRepository:
     def get_credentials(self, account_id):
         return self.accounts.get(account_id)
 
-    def list_credentials(self):
-        return sorted(self.accounts.values(), key=lambda item: item.id)
+    def count_accounts(self):
+        self.export_events.append("count")
+        return len(self.accounts)
+
+    def iter_encrypted_credentials(self, batch_size=100):
+        self.export_events.append(("iterate", batch_size))
+        for account in sorted(self.accounts.values(), key=lambda item: item.id):
+            self.export_events.append(("yield", account.id))
+            yield account
 
     def update_flags(self, account_id, changes, now):
         account = self.accounts.get(account_id)
@@ -247,9 +255,11 @@ class ScriptedResult:
 
 
 class RecordingConnection:
-    def __init__(self, rows=(), fail_at=None):
+    def __init__(self, rows=(), fail_at=None, cursor_rows=()):
         self.rows = list(rows)
+        self.cursor_rows = list(cursor_rows)
         self.executed = []
+        self.cursors = []
         self.commits = 0
         self.rollbacks = 0
         self.fail_at = fail_at
@@ -260,8 +270,37 @@ class RecordingConnection:
             raise RuntimeError("database execution failed")
         return ScriptedResult(self)
 
+    def cursor(self, name=None):
+        cursor = RecordingServerCursor(self, name)
+        self.cursors.append(cursor)
+        return cursor
+
     def commit(self):
         self.commits += 1
 
     def rollback(self):
         self.rollbacks += 1
+
+
+class RecordingServerCursor:
+    def __init__(self, connection, name):
+        self.connection = connection
+        self.name = name
+        self.executed = []
+        self.fetchmany_calls = []
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _error_type, _error, _traceback):
+        self.closed = True
+
+    def execute(self, statement, parameters=None):
+        self.executed.append((statement, parameters))
+
+    def fetchmany(self, size):
+        self.fetchmany_calls.append(size)
+        rows = self.connection.cursor_rows[:size]
+        del self.connection.cursor_rows[:size]
+        return rows

@@ -31,6 +31,7 @@ def test_settings_use_secure_bounded_defaults():
     assert settings.cookie_secure is True
     assert settings.max_content_length == 2 * 1024 * 1024
     assert settings.import_limit == 1000
+    assert settings.export_limit == 10000
     assert settings.bound_check_limit == 20
     assert settings.mail_limit == 100
     assert settings.trust_proxy is False
@@ -52,6 +53,18 @@ def test_settings_parse_trusted_proxy_cidrs():
         ip_network("10.0.0.0/8"),
         ip_network("2001:db8::/32"),
     )
+
+
+def test_settings_parse_positive_export_limit():
+    settings = Settings.from_mapping({**VALID_MAPPING, "EXPORT_LIMIT": "250"})
+
+    assert settings.export_limit == 250
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "not-an-integer"])
+def test_settings_reject_invalid_export_limit(value):
+    with pytest.raises(ValueError, match="EXPORT_LIMIT"):
+        Settings.from_mapping({**VALID_MAPPING, "EXPORT_LIMIT": value})
 
 
 @pytest.mark.parametrize(

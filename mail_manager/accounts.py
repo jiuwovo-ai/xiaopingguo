@@ -1,5 +1,6 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
+import json
 from typing import Protocol
 
 from flask import Blueprint, Flask, Response, current_app, jsonify, request
@@ -15,6 +16,7 @@ from mail_manager.models import (
 
 
 BATCH_DELETE_LIMIT = 1000
+EXPORT_BATCH_SIZE = 100
 _IMPORT_FIELDS = frozenset({"email", "password", "clientId", "refreshToken"})
 _UPDATE_FIELDS = frozenset({"bound", "token_valid"})
 
@@ -36,7 +38,11 @@ class AccountRepository(Protocol):
 
     def get_credentials(self, account_id: int) -> EncryptedCredentials | None: ...
 
-    def list_credentials(self) -> list[EncryptedCredentials]: ...
+    def count_accounts(self) -> int: ...
+
+    def iter_encrypted_credentials(
+        self, batch_size: int = EXPORT_BATCH_SIZE
+    ) -> Iterator[EncryptedCredentials]: ...
 
     def update_flags(
         self, account_id: int, changes: Mapping[str, bool], now: datetime
@@ -112,17 +118,29 @@ class PostgresAccountRepository:
             ).fetchone()
         return None if row is None else EncryptedCredentials(*row)
 
-    def list_credentials(self) -> list[EncryptedCredentials]:
+    def count_accounts(self) -> int:
         with db.transaction(self._connection()) as connection:
-            rows = connection.execute(
-                """
-                SELECT email, password_ciphertext, client_id,
-                       refresh_token_ciphertext
-                FROM accounts
-                ORDER BY id
-                """
-            ).fetchall()
-        return [EncryptedCredentials(*row) for row in rows]
+            row = connection.execute("SELECT COUNT(*) FROM accounts").fetchone()
+        if row is None:
+            raise RuntimeError("failed to count accounts")
+        return row[0]
+
+    def iter_encrypted_credentials(
+        self, batch_size: int = EXPORT_BATCH_SIZE
+    ) -> Iterator[EncryptedCredentials]:
+        with db.transaction(self._connection()) as connection:
+            with connection.cursor(name="account_export") as cursor:
+                cursor.execute(
+                    """
+                    SELECT email, password_ciphertext, client_id,
+                           refresh_token_ciphertext
+                    FROM accounts
+                    ORDER BY id
+                    """
+                )
+                while rows := cursor.fetchmany(batch_size):
+                    for row in rows:
+                        yield EncryptedCredentials(*row)
 
     def update_flags(
         self, account_id: int, changes: Mapping[str, bool], now: datetime
@@ -209,11 +227,17 @@ class AccountsService:
             raise AccountNotFound
         return self._decrypt(credentials)
 
-    def export(self) -> list[RevealedCredentials]:
-        return [
-            self._decrypt(credentials)
-            for credentials in self._repository.list_credentials()
-        ]
+    def export(
+        self, limit: int, batch_size: int = EXPORT_BATCH_SIZE
+    ) -> Iterator[RevealedCredentials]:
+        if self._repository.count_accounts() > limit:
+            raise InvalidAccountPayload(too_large=True)
+
+        def decrypt_credentials() -> Iterator[RevealedCredentials]:
+            for credentials in self._repository.iter_encrypted_credentials(batch_size):
+                yield self._decrypt(credentials)
+
+        return decrypt_credentials()
 
     def update_bound(self, account_id: int, payload: object) -> AccountMetadata:
         if (
@@ -380,20 +404,32 @@ def reveal_account(account_id: int):
 
 @blueprint.post("/api/accounts/export")
 def export_accounts():
-    lines = [
-        "----".join(
-            (
-                credentials.email,
-                credentials.password,
-                credentials.client_id,
-                credentials.refresh_token,
+    try:
+        credentials = _service().export(current_app.config["EXPORT_LIMIT"])
+    except InvalidAccountPayload as error:
+        return _invalid_payload_response(error)
+
+    def generate_lines():
+        # Start the WSGI response without forcing the first credential read.
+        yield ""
+        for record in credentials:
+            yield (
+                json.dumps(
+                    {
+                        "email": record.email,
+                        "password": record.password,
+                        "clientId": record.client_id,
+                        "refreshToken": record.refresh_token,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
             )
-        )
-        for credentials in _service().export()
-    ]
-    body = "".join(f"{line}\n" for line in lines)
-    response = Response(body, content_type="text/plain; charset=utf-8")
-    response.headers["Content-Disposition"] = "attachment; filename=accounts.txt"
+
+    response = Response(
+        generate_lines(), content_type="application/x-ndjson; charset=utf-8"
+    )
+    response.headers["Content-Disposition"] = "attachment; filename=accounts.jsonl"
     response.headers["Cache-Control"] = "no-store"
     return response
 
