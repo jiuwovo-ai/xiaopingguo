@@ -351,3 +351,78 @@ test.each(["success", "failure"])(
     });
   },
 );
+
+
+test("a late startup check rejection cannot hide a successful login", async () => {
+  const api = new FakeApi();
+  let rejectStartup;
+  api.get.mockImplementation((path) => {
+    if (path === "/api/check-auth") {
+      return new Promise((_resolve, reject) => { rejectStartup = reject; });
+    }
+    if (path === "/api/accounts") {
+      return Promise.resolve([]);
+    }
+    throw new Error(`unexpected GET ${path}`);
+  });
+  api.post.mockImplementation((path) => {
+    if (path === "/api/login") {
+      return Promise.resolve({ authenticated: true, csrfToken: "fresh-login-csrf" });
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+  await mountPage(api);
+  document.querySelector("#login-password").value = "correct password";
+  document.querySelector("#login-form").dispatchEvent(new Event("submit", {
+    bubbles: true,
+    cancelable: true,
+  }));
+  await vi.waitFor(() => {
+    expect(document.querySelector("#dashboard").hidden).toBe(false);
+  });
+
+  rejectStartup(new Error("startup timeout"));
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(document.querySelector("#dashboard").hidden).toBe(false);
+  expect(document.querySelector("#app-status").textContent).not.toContain("startup timeout");
+  expect(api.setCsrfToken).toHaveBeenLastCalledWith("fresh-login-csrf");
+});
+
+
+test("a second login submit cannot start while the first login is pending", async () => {
+  const api = new FakeApi();
+  let resolveLogin;
+  api.get.mockImplementation((path) => {
+    if (path === "/api/check-auth") {
+      return Promise.resolve({ authenticated: false });
+    }
+    if (path === "/api/accounts") {
+      return Promise.resolve([]);
+    }
+    throw new Error(`unexpected GET ${path}`);
+  });
+  api.post.mockImplementation((path) => {
+    if (path === "/api/login") {
+      return new Promise((resolve) => { resolveLogin = resolve; });
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+  await mountPage(api);
+  const form = document.querySelector("#login-form");
+  document.querySelector("#login-password").value = "correct password";
+
+  form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(resolveLogin).toBeTypeOf("function"));
+  form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await Promise.resolve();
+
+  expect(api.post.mock.calls.filter(([path]) => path === "/api/login")).toHaveLength(1);
+  resolveLogin({ authenticated: true, csrfToken: "single-login-csrf" });
+  await vi.waitFor(() => {
+    expect(api.setCsrfToken).toHaveBeenCalledWith("single-login-csrf");
+  });
+  expect(api.post.mock.calls.filter(([path]) => path === "/api/login")).toHaveLength(1);
+  expect(api.setCsrfToken).toHaveBeenLastCalledWith("single-login-csrf");
+});

@@ -208,11 +208,13 @@ export function bootstrap(doc = document, api = new ApiClient()) {
   let authOperationVersion = 0;
   let logoutBarrier = Promise.resolve();
   let logoutPending = false;
+  let loginPending = false;
 
   const loginView = doc.querySelector("#login-view");
   const dashboard = doc.querySelector("#dashboard");
   const loginForm = doc.querySelector("#login-form");
   const loginPassword = doc.querySelector("#login-password");
+  const loginSubmit = loginForm.querySelector('button[type="submit"]');
   const status = doc.querySelector("#app-status");
   const rows = doc.querySelector("#account-rows");
   const search = doc.querySelector("#search-input");
@@ -370,14 +372,20 @@ export function bootstrap(doc = document, api = new ApiClient()) {
 
   loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const loginVersion = ++authOperationVersion;
-    await logoutBarrier;
-    if (loginVersion !== authOperationVersion) {
+    if (loginPending) {
       return;
     }
-    const loginEpoch = authEpoch;
+    loginPending = true;
+    loginSubmit.disabled = true;
+    const loginVersion = ++authOperationVersion;
+    const suppliedPassword = loginPassword.value;
     try {
-      const result = await api.post("/api/login", { password: loginPassword.value });
+      await logoutBarrier;
+      if (loginVersion !== authOperationVersion) {
+        return;
+      }
+      const loginEpoch = authEpoch;
+      const result = await api.post("/api/login", { password: suppliedPassword });
       if (loginEpoch !== authEpoch || loginVersion !== authOperationVersion) {
         return;
       }
@@ -387,7 +395,12 @@ export function bootstrap(doc = document, api = new ApiClient()) {
       showAuthenticated(true);
       await run(refreshAccounts, "账号已载入");
     } catch (error) {
-      setStatus(status, errorMessage(error), "error");
+      if (loginVersion === authOperationVersion) {
+        setStatus(status, errorMessage(error), "error");
+      }
+    } finally {
+      loginPending = false;
+      loginSubmit.disabled = false;
     }
   });
 
@@ -698,6 +711,9 @@ export function bootstrap(doc = document, api = new ApiClient()) {
       showAuthenticated(true);
       await refreshAccounts();
     } catch (error) {
+      if (checkEpoch !== authEpoch || checkVersion !== authOperationVersion) {
+        return;
+      }
       showAuthenticated(false);
       setStatus(status, errorMessage(error), "error");
     }
