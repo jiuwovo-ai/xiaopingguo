@@ -5,7 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "xiaopingguo-mail-manager"
 version = "1.0.0"
+description = "小苹果邮箱助手：基于 Flask、PostgreSQL 与 Microsoft Graph 的安全邮箱管理工具"
+readme = "README.md"
 requires-python = ">=3.12"
+license = "GPL-3.0-only"
+authors = [
+    { name = "jiuwovo", email = "jiuwovo@gmail.com" },
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Framework :: Flask",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "Flask>=3.1,<4",
     "psycopg[binary]>=3,<4",
@@ -26,6 +41,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "postgres: tests that require TEST_DATABASE_URL and a dedicated PostgreSQL database",
+]
 
 [tool.setuptools]
 packages = ["mail_manager"]
