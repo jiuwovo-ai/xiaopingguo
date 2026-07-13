@@ -90,7 +90,11 @@ export function renderMailList(parent, messages) {
     button.append(
       element("strong", "mail-subject", message.subject || "（无主题）"),
       element("span", "mail-sender", message.sender || message.from || "未知发件人"),
-      element("time", "mail-time", message.receivedAt || message.receivedDateTime || ""),
+      element(
+        "time",
+        "mail-time",
+        message.receivedAt || message.receivedDateTime || message.date || "",
+      ),
     );
     parent.append(button);
   });

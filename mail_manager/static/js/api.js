@@ -98,7 +98,10 @@ export class ApiClient extends EventTarget {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
-      const payload = await readPayload(response, responseType);
+      const payload = await readPayload(
+        response,
+        response.ok ? responseType : "json",
+      );
       if (!response.ok) {
         if (response.status === 401) {
           this.dispatchEvent(new Event("unauthorized"));
@@ -122,4 +125,3 @@ export class ApiClient extends EventTarget {
     }
   }
 }
-

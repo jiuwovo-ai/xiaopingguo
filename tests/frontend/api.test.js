@@ -75,3 +75,16 @@ test("non-success JSON responses become ApiError values", async () => {
     payload: { error: "invalid request" },
   });
 });
+
+
+test("download requests still decode JSON error responses", async () => {
+  fetch.mockResolvedValue(Response.json({ error: "request too large" }, { status: 413 }));
+  const api = new ApiClient();
+
+  await expect(api.post("/api/accounts/export", undefined, { responseType: "blob" }))
+    .rejects.toMatchObject({
+      message: "request too large",
+      status: 413,
+      payload: { error: "request too large" },
+    });
+});
