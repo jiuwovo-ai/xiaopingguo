@@ -1,11 +1,15 @@
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from email.utils import parseaddr
+import math
 import re
-from threading import Lock
+import secrets
+import time
 from typing import Protocol
 
+import psycopg
 from flask import (
     Blueprint,
     Flask,
@@ -25,15 +29,25 @@ from mail_manager.graph import (
     UpstreamRateLimited,
     UpstreamUnavailable,
 )
-from mail_manager.models import AccountSummary, MailManagerError, MailView
+from mail_manager.models import (
+    AccountSummary,
+    MailManagerError,
+    MailView,
+    RefreshClaim,
+)
 
 
 MAX_ACCOUNT_ID = (1 << 63) - 1
 MAX_BATCH_SIZE = 20
 MAX_MAIL_RESULTS = 100
 MAX_KEYWORD_LENGTH = 128
-RANDOM_CANDIDATE_LIMIT = 20
+RANDOM_CANDIDATE_LIMIT = 5
 BOUND_MESSAGE_LIMIT = 100
+RANDOM_BOUND_MESSAGE_LIMIT = 20
+RANDOM_DEADLINE_SECONDS = 30
+REFRESH_LEASE_TTL = timedelta(seconds=30)
+FINALIZE_ATTEMPTS = 3
+FINALIZE_BACKOFF_SECONDS = 0.01
 _FOLDERS = frozenset({"inbox", "junkemail"})
 _CODE_CONTEXTS = (
     "verification code",
@@ -41,11 +55,16 @@ _CODE_CONTEXTS = (
     "one-time code",
     "one time code",
     "verify code",
+    "please use",
+    "expires",
     "验证码",
     "otp",
     "code",
 )
-_CODE_PATTERN = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{4,8})(?![A-Za-z0-9])")
+_CODE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]{4,8}(?![A-Za-z0-9]))"
+    r"(?=[A-Za-z0-9]*[0-9])([A-Za-z0-9]{4,8})(?![A-Za-z0-9])"
+)
 _CODE_STOPWORDS = frozenset(
     {"code", "security", "verify", "your", "login", "openai"}
 )
@@ -67,6 +86,16 @@ class TokenInvalid(MailError):
     pass
 
 
+class RefreshBusy(MailError):
+    def __init__(self, retry_after: int):
+        self.retry_after = max(1, min(30, retry_after))
+        super().__init__("account refresh is already in progress")
+
+
+class RefreshPersistenceError(MailError):
+    pass
+
+
 class VerificationCodeNotFound(MailError, LookupError):
     pass
 
@@ -76,13 +105,19 @@ class NoUnboundAccount(MailError, LookupError):
 
 
 class MailRepository(Protocol):
-    def refresh_credentials(
-        self,
-        account_id: int,
-        graph: GraphClient,
-        cipher: CredentialCipher,
-        clock: Callable[[], datetime],
-    ) -> str: ...
+    def claim_refresh(
+        self, account_id: int, lease: str, now: datetime, ttl: timedelta
+    ) -> RefreshClaim: ...
+
+    def finalize_refresh(
+        self, account_id: int, lease: str, ciphertext: str, now: datetime
+    ) -> bool: ...
+
+    def invalidate_refresh(
+        self, account_id: int, lease: str, now: datetime
+    ) -> bool: ...
+
+    def release_refresh(self, account_id: int, lease: str) -> bool: ...
 
     def set_bound(self, account_id: int, bound: bool, now: datetime) -> bool: ...
 
@@ -96,77 +131,154 @@ class PostgresMailRepository:
     def _connection(self):
         source = self._connection_source
         if source is None:
-            return db.get_db()
-        return source() if callable(source) else source
+            return db.connect_database(current_app.config["DATABASE_URL"]), True
+        if callable(source):
+            return source(), True
+        return source, False
 
-    def refresh_credentials(
+    @contextmanager
+    def _transaction(self):
+        connection, owned = self._connection()
+        primary_error = None
+        try:
+            with db.transaction(connection):
+                yield connection
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            if owned:
+                db._run_cleanup(connection.close, "database close", primary_error)
+
+    def claim_refresh(
         self,
         account_id: int,
-        graph: GraphClient,
-        cipher: CredentialCipher,
-        clock: Callable[[], datetime],
-    ) -> str:
+        lease: str,
+        now: datetime,
+        ttl: timedelta = REFRESH_LEASE_TTL,
+    ) -> RefreshClaim:
         _validate_account_id(account_id)
-        invalid_grant = None
-        access_token = None
-        with db.transaction(self._connection()) as connection:
-            connection.execute("SELECT pg_advisory_xact_lock(%s)", (account_id,))
-            row = connection.execute(
-                """
-                SELECT client_id, refresh_token_ciphertext, token_valid
-                FROM accounts
-                WHERE id = %s
-                FOR UPDATE
-                """,
-                (account_id,),
-            ).fetchone()
-            if row is None:
-                raise MailAccountNotFound
-            client_id, refresh_ciphertext, token_valid = row
-            if not token_valid:
-                raise TokenInvalid
-
-            refresh_token = cipher.decrypt(refresh_ciphertext)
-            try:
-                access_token, new_refresh_token = graph.refresh(
-                    client_id, refresh_token
-                )
-            except InvalidGrant as error:
-                now = _as_utc(clock())
-                connection.execute(
+        if not isinstance(lease, str) or not lease:
+            raise ValueError("lease must be a non-empty string")
+        now = _as_utc(now)
+        expires_at = now + ttl
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
                     """
                     UPDATE accounts
-                    SET token_valid = FALSE, updated_at = %s
+                    SET refresh_lease_token = %s,
+                        refresh_lease_expires_at = %s
+                    WHERE id = %s
+                      AND token_valid = TRUE
+                      AND (
+                          refresh_lease_token IS NULL
+                          OR refresh_lease_expires_at <= %s
+                      )
+                    RETURNING client_id, refresh_token_ciphertext
+                    """,
+                    (lease, expires_at, account_id, now),
+                ).fetchone()
+                if row is not None:
+                    return RefreshClaim(
+                        client_id=row[0], refresh_token_ciphertext=row[1]
+                    )
+                state = connection.execute(
+                    """
+                    SELECT token_valid, refresh_lease_expires_at
+                    FROM accounts
                     WHERE id = %s
                     """,
-                    (now, account_id),
-                )
-                invalid_grant = error
-            else:
-                now = _as_utc(clock())
-                new_refresh_ciphertext = cipher.encrypt(new_refresh_token)
-                connection.execute(
+                    (account_id,),
+                ).fetchone()
+        except psycopg.Error:
+            raise RefreshPersistenceError("refresh claim failed") from None
+
+        if state is None:
+            raise MailAccountNotFound
+        token_valid, lease_expires_at = state
+        if not token_valid:
+            raise TokenInvalid
+        retry_after = 1
+        if isinstance(lease_expires_at, datetime):
+            seconds = (_as_utc(lease_expires_at) - now).total_seconds()
+            retry_after = max(1, min(30, math.ceil(seconds)))
+        raise RefreshBusy(retry_after)
+
+    def finalize_refresh(
+        self,
+        account_id: int,
+        lease: str,
+        ciphertext: str,
+        now: datetime,
+    ) -> bool:
+        _validate_account_id(account_id)
+        now = _as_utc(now)
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
                     """
                     UPDATE accounts
                     SET refresh_token_ciphertext = %s,
                         token_valid = TRUE,
                         last_refresh_time = %s,
-                        updated_at = %s
-                    WHERE id = %s
+                        updated_at = %s,
+                        refresh_lease_token = NULL,
+                        refresh_lease_expires_at = NULL
+                    WHERE id = %s AND refresh_lease_token = %s
+                    RETURNING id
                     """,
-                    (new_refresh_ciphertext, now, now, account_id),
-                )
+                    (ciphertext, now, now, account_id, lease),
+                ).fetchone()
+        except psycopg.Error:
+            raise RefreshPersistenceError("refresh finalization failed") from None
+        return row is not None
 
-        if invalid_grant is not None:
-            raise invalid_grant
-        if not isinstance(access_token, str) or not access_token:
-            raise UpstreamProtocolError("Microsoft Graph omitted the access token")
-        return access_token
+    def invalidate_refresh(
+        self, account_id: int, lease: str, now: datetime
+    ) -> bool:
+        _validate_account_id(account_id)
+        now = _as_utc(now)
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
+                    """
+                    UPDATE accounts
+                    SET token_valid = FALSE,
+                        updated_at = %s,
+                        refresh_lease_token = NULL,
+                        refresh_lease_expires_at = NULL
+                    WHERE id = %s AND refresh_lease_token = %s
+                    RETURNING id
+                    """,
+                    (now, account_id, lease),
+                ).fetchone()
+        except psycopg.Error:
+            raise RefreshPersistenceError("refresh invalidation failed") from None
+        return row is not None
+
+    def release_refresh(self, account_id: int, lease: str) -> bool:
+        _validate_account_id(account_id)
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
+                    """
+                    UPDATE accounts
+                    SET refresh_lease_token = NULL,
+                        refresh_lease_expires_at = NULL
+                    WHERE id = %s AND refresh_lease_token = %s
+                    RETURNING id
+                    """,
+                    (account_id, lease),
+                ).fetchone()
+        except psycopg.Error:
+            raise RefreshPersistenceError("refresh lease release failed") from None
+        return row is not None
 
     def set_bound(self, account_id: int, bound: bool, now: datetime) -> bool:
         _validate_account_id(account_id)
         now = _as_utc(now)
-        with db.transaction(self._connection()) as connection:
+        with self._transaction() as connection:
             row = connection.execute(
                 """
                 UPDATE accounts
@@ -182,14 +294,14 @@ class PostgresMailRepository:
 
     def random_unbound_candidates(self, limit: int) -> list[AccountSummary]:
         if type(limit) is not int or not 1 <= limit <= RANDOM_CANDIDATE_LIMIT:
-            raise ValueError("limit must be from 1 to 20")
-        with db.transaction(self._connection()) as connection:
+            raise ValueError("limit must be from 1 to 5")
+        with self._transaction() as connection:
             rows = connection.execute(
                 """
                 SELECT id, email
                 FROM accounts
                 WHERE bound = FALSE AND token_valid = TRUE
-                ORDER BY RANDOM()
+                ORDER BY id
                 LIMIT %s
                 """,
                 (limit,),
@@ -198,33 +310,96 @@ class PostgresMailRepository:
 
 
 class TokenCoordinator:
-    def __init__(self, repository, graph, cipher, clock=lambda: datetime.now(UTC)):
+    def __init__(
+        self,
+        repository,
+        graph_client_factory,
+        cipher,
+        clock=lambda: datetime.now(UTC),
+        *,
+        sleep=time.sleep,
+        lease_factory=lambda: secrets.token_urlsafe(24),
+    ):
         self._repository = repository
-        self._graph = graph
+        self._graph_client_factory = graph_client_factory
         self._cipher = cipher
         self._clock = clock
-        self._locks_guard = Lock()
-        self._account_locks: dict[int, Lock] = {}
+        self._sleep = sleep
+        self._lease_factory = lease_factory
 
     def access_token(self, account_id: int) -> str:
         _validate_account_id(account_id)
-        with self._locks_guard:
-            account_lock = self._account_locks.setdefault(account_id, Lock())
-        with account_lock:
-            return self._repository.refresh_credentials(
-                account_id,
-                self._graph,
-                self._cipher,
-                self._clock,
+        lease = self._lease_factory()
+        try:
+            claim = self._repository.claim_refresh(
+                account_id, lease, _as_utc(self._clock()), REFRESH_LEASE_TTL
             )
+        except RefreshPersistenceError:
+            raise UpstreamUnavailable("refresh storage is unavailable") from None
+
+        try:
+            refresh_token = self._cipher.decrypt(claim.refresh_token_ciphertext)
+            graph = self._graph_client_factory()
+            access_token, new_refresh_token = graph.refresh(
+                claim.client_id, refresh_token
+            )
+            new_ciphertext = self._cipher.encrypt(new_refresh_token)
+        except InvalidGrant:
+            try:
+                self._repository.invalidate_refresh(
+                    account_id, lease, _as_utc(self._clock())
+                )
+            except RefreshPersistenceError:
+                pass
+            raise
+        except BaseException:
+            self._release_best_effort(account_id, lease)
+            raise
+
+        for attempt in range(FINALIZE_ATTEMPTS):
+            try:
+                finalized = self._repository.finalize_refresh(
+                    account_id,
+                    lease,
+                    new_ciphertext,
+                    _as_utc(self._clock()),
+                )
+            except RefreshPersistenceError:
+                if attempt == FINALIZE_ATTEMPTS - 1:
+                    raise UpstreamUnavailable(
+                        "refresh storage is unavailable"
+                    ) from None
+                self._sleep(FINALIZE_BACKOFF_SECONDS * (2**attempt))
+                continue
+            if not finalized:
+                raise RefreshBusy(1)
+            return access_token
+        raise RuntimeError("unreachable refresh finalization state")
+
+    def _release_best_effort(self, account_id: int, lease: str) -> None:
+        try:
+            self._repository.release_refresh(account_id, lease)
+        except BaseException:
+            pass
 
 
 class MailService:
-    def __init__(self, repository, coordinator, graph, clock=lambda: datetime.now(UTC)):
+    def __init__(
+        self,
+        repository,
+        coordinator,
+        graph_client_factory,
+        clock=lambda: datetime.now(UTC),
+        *,
+        monotonic=time.monotonic,
+        randomizer=None,
+    ):
         self._repository = repository
         self._coordinator = coordinator
-        self._graph = graph
+        self._graph_client_factory = graph_client_factory
         self._clock = clock
+        self._monotonic = monotonic
+        self._randomizer = randomizer or secrets.SystemRandom()
 
     def list_mail(self, account_id: int, folder: str, limit: int):
         _validate_account_id(account_id)
@@ -232,7 +407,8 @@ class MailService:
             raise InvalidMailPayload
         _validate_result_limit(limit)
         access_token = self._coordinator.access_token(account_id)
-        raw_messages = self._graph.list_messages(access_token, folder, limit)
+        graph = self._graph_client_factory()
+        raw_messages = graph.list_messages(access_token, folder, limit)
         return [_serialize_message(_normalize_message(item)) for item in raw_messages]
 
     def verify_code(
@@ -259,9 +435,12 @@ class MailService:
                 return code
         raise VerificationCodeNotFound
 
-    def check_bound(self, account_id: int) -> bool:
+    def check_bound(
+        self, account_id: int, message_limit: int = BOUND_MESSAGE_LIMIT
+    ) -> bool:
         _validate_account_id(account_id)
-        messages = self.list_mail(account_id, "inbox", BOUND_MESSAGE_LIMIT)
+        _validate_result_limit(message_limit)
+        messages = self.list_mail(account_id, "inbox", message_limit)
         bound = any(_is_openai_sender(message["sender"]) for message in messages)
         if not self._repository.set_bound(account_id, bound, _as_utc(self._clock())):
             raise MailAccountNotFound
@@ -287,14 +466,18 @@ class MailService:
             return list(executor.map(lambda operation: operation(), operations))
 
     def random_unbound(self):
+        deadline = self._monotonic() + RANDOM_DEADLINE_SECONDS
         candidates = self._repository.random_unbound_candidates(
             RANDOM_CANDIDATE_LIMIT
         )
+        self._randomizer.shuffle(candidates)
         for candidate in candidates:
+            if self._monotonic() >= deadline:
+                raise UpstreamUnavailable("random account check timed out")
             try:
-                if self.check_bound(candidate.id):
+                if self.check_bound(candidate.id, RANDOM_BOUND_MESSAGE_LIMIT):
                     return {"id": candidate.id, "email": candidate.email}
-            except (InvalidGrant, TokenInvalid, MailAccountNotFound):
+            except (InvalidGrant, TokenInvalid, RefreshBusy, MailAccountNotFound):
                 continue
         raise NoUnboundAccount
 
@@ -433,6 +616,11 @@ def _error_response(error):
         return jsonify(error="not found"), 404
     if isinstance(error, (InvalidGrant, TokenInvalid)):
         return jsonify(error="account token invalid"), 409
+    if isinstance(error, RefreshBusy):
+        response = jsonify(error="account refresh busy")
+        response.status_code = 409
+        response.headers["Retry-After"] = str(error.retry_after)
+        return response
     if isinstance(error, UpstreamRateLimited):
         response = jsonify(error="upstream rate limited")
         response.status_code = 429
@@ -449,6 +637,7 @@ def _error_response(error):
 _EXPECTED_ERRORS = (
     MailAccountNotFound,
     TokenInvalid,
+    RefreshBusy,
     VerificationCodeNotFound,
     NoUnboundAccount,
     InvalidGrant,
@@ -526,15 +715,13 @@ def init_app(app: Flask) -> None:
     repository = app.config.get("MAIL_REPOSITORY")
     if repository is None:
         repository = PostgresMailRepository()
-    graph = app.config.get("GRAPH_CLIENT")
-    if graph is None:
-        graph = GraphClient()
+    graph_client_factory = app.config.get("GRAPH_CLIENT_FACTORY", GraphClient)
     cipher = app.config.get("CREDENTIAL_CIPHER")
     if cipher is None:
         cipher = CredentialCipher(app.config["CREDENTIALS_ENCRYPTION_KEY"])
     clock = app.config.get("MAIL_CLOCK", lambda: datetime.now(UTC))
-    coordinator = TokenCoordinator(repository, graph, cipher, clock)
+    coordinator = TokenCoordinator(repository, graph_client_factory, cipher, clock)
     app.extensions["mail_service"] = MailService(
-        repository, coordinator, graph, clock
+        repository, coordinator, graph_client_factory, clock
     )
     app.register_blueprint(blueprint)

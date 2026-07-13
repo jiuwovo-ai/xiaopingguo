@@ -5,6 +5,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     password_ciphertext TEXT NOT NULL,
     client_id TEXT NOT NULL,
     refresh_token_ciphertext TEXT NOT NULL,
+    refresh_lease_token TEXT,
+    refresh_lease_expires_at TIMESTAMP WITH TIME ZONE,
     last_refresh_time TIMESTAMP WITH TIME ZONE,
     bound BOOLEAN NOT NULL DEFAULT FALSE,
     bound_at TIMESTAMP WITH TIME ZONE,
@@ -18,6 +20,16 @@ CREATE TABLE IF NOT EXISTS accounts (
 
 CREATE INDEX IF NOT EXISTS accounts_status_idx
     ON accounts (bound, token_valid);
+
+ALTER TABLE accounts
+    ADD COLUMN IF NOT EXISTS refresh_lease_token TEXT;
+
+ALTER TABLE accounts
+    ADD COLUMN IF NOT EXISTS refresh_lease_expires_at TIMESTAMP WITH TIME ZONE;
+
+CREATE INDEX IF NOT EXISTS accounts_refresh_lease_expires_at_idx
+    ON accounts (refresh_lease_expires_at)
+    WHERE refresh_lease_token IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS auth_sessions (
     session_hash TEXT PRIMARY KEY,

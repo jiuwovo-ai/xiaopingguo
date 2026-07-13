@@ -115,6 +115,8 @@ class FakeStoredAccount:
     bound: bool = False
     bound_at: object = None
     token_valid: bool = True
+    refresh_lease_token: str | None = None
+    refresh_lease_expires_at: object = None
 
 
 class FakeAccountRepository:
@@ -347,6 +349,14 @@ class FakeGraphClient:
         self.refresh_hook = None
         self.list_hook = None
 
+    def spawn(self):
+        client = FakeGraphClient(self.messages)
+        client.refresh_error = self.refresh_error
+        client.list_error = self.list_error
+        client.refresh_hook = self.refresh_hook
+        client.list_hook = self.list_hook
+        return client
+
     def refresh(self, client_id, refresh_token):
         self.events.append(("refresh", client_id, refresh_token))
         if self.refresh_hook is not None:
@@ -369,34 +379,87 @@ class FakeMailRepository:
         self.accounts = {account.id: account for account in accounts}
         self.events = []
         self.candidate_limit = None
+        self._guard = Lock()
+        self.finalize_errors = []
 
-    def refresh_credentials(self, account_id, graph, cipher, clock):
-        from mail_manager import graph as graph_errors
-        from mail_manager.mail import MailAccountNotFound, TokenInvalid
-
-        account = self.accounts.get(account_id)
-        if account is None:
-            raise MailAccountNotFound
-        if not account.token_valid:
-            raise TokenInvalid
-        refresh_token = cipher.decrypt(account.refresh_token_ciphertext)
-        try:
-            access_token, new_refresh_token = graph.refresh(
-                account.client_id, refresh_token
-            )
-        except graph_errors.InvalidGrant:
-            self.accounts[account_id] = replace(account, token_valid=False)
-            self.events.append(("invalid", account_id))
-            raise
-        ciphertext = cipher.encrypt(new_refresh_token)
-        self.accounts[account_id] = replace(
-            account,
-            refresh_token_ciphertext=ciphertext,
-            token_valid=True,
-            last_refresh_time=clock(),
+    def claim_refresh(self, account_id, lease, now, ttl):
+        from mail_manager.mail import (
+            MailAccountNotFound,
+            RefreshBusy,
+            TokenInvalid,
         )
-        self.events.append(("persist", account_id, ciphertext))
-        return access_token
+        from mail_manager.models import RefreshClaim
+
+        with self._guard:
+            account = self.accounts.get(account_id)
+            if account is None:
+                raise MailAccountNotFound
+            if not account.token_valid:
+                raise TokenInvalid
+            if (
+                account.refresh_lease_token is not None
+                and account.refresh_lease_expires_at > now
+            ):
+                retry_after = max(
+                    1,
+                    min(30, int((account.refresh_lease_expires_at - now).total_seconds())),
+                )
+                raise RefreshBusy(retry_after)
+            self.accounts[account_id] = replace(
+                account,
+                refresh_lease_token=lease,
+                refresh_lease_expires_at=now + ttl,
+            )
+            self.events.append(("claim", account_id, lease))
+            return RefreshClaim(
+                client_id=account.client_id,
+                refresh_token_ciphertext=account.refresh_token_ciphertext,
+            )
+
+    def finalize_refresh(self, account_id, lease, ciphertext, now):
+        with self._guard:
+            if self.finalize_errors:
+                raise self.finalize_errors.pop(0)
+            account = self.accounts.get(account_id)
+            if account is None or account.refresh_lease_token != lease:
+                return False
+            self.accounts[account_id] = replace(
+                account,
+                refresh_token_ciphertext=ciphertext,
+                token_valid=True,
+                last_refresh_time=now,
+                refresh_lease_token=None,
+                refresh_lease_expires_at=None,
+            )
+            self.events.append(("persist", account_id, ciphertext))
+            return True
+
+    def invalidate_refresh(self, account_id, lease, now):
+        with self._guard:
+            account = self.accounts.get(account_id)
+            if account is None or account.refresh_lease_token != lease:
+                return False
+            self.accounts[account_id] = replace(
+                account,
+                token_valid=False,
+                refresh_lease_token=None,
+                refresh_lease_expires_at=None,
+            )
+            self.events.append(("invalid", account_id))
+            return True
+
+    def release_refresh(self, account_id, lease):
+        with self._guard:
+            account = self.accounts.get(account_id)
+            if account is None or account.refresh_lease_token != lease:
+                return False
+            self.accounts[account_id] = replace(
+                account,
+                refresh_lease_token=None,
+                refresh_lease_expires_at=None,
+            )
+            self.events.append(("release", account_id))
+            return True
 
     def set_bound(self, account_id, bound, now):
         account = self.accounts.get(account_id)
@@ -416,6 +479,6 @@ class FakeMailRepository:
         self.candidate_limit = limit
         return [
             AccountSummary(id=account.id, email=account.email)
-            for account in self.accounts.values()
+            for account in sorted(self.accounts.values(), key=lambda item: item.id)
             if not account.bound and account.token_valid
         ][:limit]

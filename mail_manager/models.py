@@ -64,3 +64,9 @@ class MailView:
 class AccountSummary:
     id: int
     email: str
+
+
+@dataclass(frozen=True)
+class RefreshClaim:
+    client_id: str
+    refresh_token_ciphertext: str = field(repr=False)

@@ -139,6 +139,8 @@ class PostgresAccountRepository:
                         refresh_token_ciphertext =
                             EXCLUDED.refresh_token_ciphertext,
                         token_valid = TRUE,
+                        refresh_lease_token = NULL,
+                        refresh_lease_expires_at = NULL,
                         updated_at = CURRENT_TIMESTAMP
                     """,
                     (
