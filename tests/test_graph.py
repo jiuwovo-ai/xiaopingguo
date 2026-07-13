@@ -1,0 +1,368 @@
+from importlib import import_module
+from urllib.parse import parse_qs, urlsplit
+import traceback
+
+import pytest
+import requests
+
+
+graph = import_module("mail_manager.graph")
+
+
+def test_graph_client_exposes_fixed_microsoft_endpoints():
+    assert graph.TOKEN_URL == (
+        "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+    )
+    assert graph.GRAPH_BASE == "https://graph.microsoft.com/v1.0"
+    assert graph.GraphClient().timeout == (5, 15)
+
+
+def test_refresh_posts_only_the_fixed_consumer_oauth_form(requests_mock):
+    session = requests.Session()
+    requests_mock.post(
+        graph.TOKEN_URL,
+        json={"access_token": "access-new", "refresh_token": "refresh-new"},
+    )
+
+    result = graph.GraphClient(session=session, timeout=(1, 2)).refresh(
+        "client-id", "refresh-old"
+    )
+
+    assert result == ("access-new", "refresh-new")
+    request = requests_mock.last_request
+    assert request.timeout == (1, 2)
+    assert parse_qs(request.text) == {
+        "client_id": ["client-id"],
+        "grant_type": ["refresh_token"],
+        "refresh_token": ["refresh-old"],
+        "scope": ["offline_access openid profile Mail.Read"],
+    }
+
+
+def test_refresh_falls_back_to_the_existing_refresh_token(requests_mock):
+    requests_mock.post(graph.TOKEN_URL, json={"access_token": "access-new"})
+
+    assert graph.GraphClient().refresh("client-id", "refresh-old") == (
+        "access-new",
+        "refresh-old",
+    )
+
+
+@pytest.mark.parametrize(
+    ("client_id", "refresh_token"),
+    [
+        (None, "refresh-old"),
+        ("", "refresh-old"),
+        (42, "refresh-old"),
+        ("client-id", None),
+        ("client-id", ""),
+        ("client-id", object()),
+    ],
+)
+def test_refresh_rejects_missing_or_mistyped_credentials_locally(
+    requests_mock, client_id, refresh_token
+):
+    requests_mock.post(graph.TOKEN_URL, json={"access_token": "unused"})
+
+    with pytest.raises(ValueError) as captured:
+        graph.GraphClient().refresh(client_id, refresh_token)
+
+    assert requests_mock.call_count == 0
+    assert "refresh-old" not in str(captured.value)
+
+
+def test_refresh_maps_only_exact_invalid_grant_errors(requests_mock):
+    requests_mock.post(
+        graph.TOKEN_URL,
+        status_code=400,
+        json={"error": "invalid_grant", "error_description": "response-secret"},
+    )
+
+    with pytest.raises(graph.InvalidGrant) as captured:
+        graph.GraphClient().refresh("client-id", "refresh-secret")
+
+    assert "response-secret" not in str(captured.value)
+    assert "refresh-secret" not in repr(captured.value)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"error": "invalid_client"},
+        {"error": "INVALID_GRANT"},
+        {},
+    ],
+)
+def test_refresh_maps_other_400_errors_to_protocol_error(requests_mock, payload):
+    requests_mock.post(graph.TOKEN_URL, status_code=400, json=payload)
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient().refresh("client-id", "refresh-secret")
+
+
+@pytest.mark.parametrize(
+    ("retry_after_header", "expected"),
+    [
+        ("later", None),
+        ("-1", None),
+        ("999999999999999999999999999999999999", 3600),
+        ("120", 120),
+    ],
+)
+def test_refresh_parses_retry_after_with_a_safe_upper_bound(
+    requests_mock, retry_after_header, expected
+):
+    requests_mock.post(
+        graph.TOKEN_URL,
+        status_code=429,
+        headers={"Retry-After": retry_after_header},
+        text="response-secret",
+    )
+
+    with pytest.raises(graph.UpstreamRateLimited) as captured:
+        graph.GraphClient().refresh("client-id", "refresh-secret")
+
+    assert captured.value.retry_after == expected
+    assert "response-secret" not in repr(captured.value)
+
+
+@pytest.mark.parametrize("status_code", [500, 503, 599])
+def test_refresh_maps_server_errors_to_upstream_unavailable(requests_mock, status_code):
+    requests_mock.post(graph.TOKEN_URL, status_code=status_code, text="response-secret")
+
+    with pytest.raises(graph.UpstreamUnavailable):
+        graph.GraphClient().refresh("client-id", "refresh-secret")
+
+
+@pytest.mark.parametrize("network_error", [requests.Timeout, requests.ConnectionError])
+def test_refresh_maps_network_failures_to_upstream_unavailable(
+    requests_mock, network_error
+):
+    refresh_secret = "refresh-secret"
+    requests_mock.post(graph.TOKEN_URL, exc=network_error("network-secret"))
+
+    with pytest.raises(graph.UpstreamUnavailable) as captured:
+        graph.GraphClient().refresh("client-id", refresh_secret)
+
+    rendered = "".join(
+        traceback.format_exception(
+            type(captured.value), captured.value, captured.value.__traceback__
+        )
+    )
+    assert "network-secret" not in rendered
+    assert "refresh-secret" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("response_kwargs", "sensitive_value"),
+    [
+        ({"text": "not-json-response-secret"}, "not-json-response-secret"),
+        ({"json": {}}, "refresh-secret"),
+        ({"json": {"access_token": None}}, "refresh-secret"),
+    ],
+)
+def test_refresh_rejects_invalid_success_payload_without_leaking_secrets(
+    requests_mock, response_kwargs, sensitive_value
+):
+    refresh_secret = "refresh-secret"
+    requests_mock.post(graph.TOKEN_URL, **response_kwargs)
+
+    with pytest.raises(graph.UpstreamProtocolError) as captured:
+        graph.GraphClient().refresh("client-id", refresh_secret)
+
+    rendered = "".join(
+        traceback.format_exception(
+            type(captured.value), captured.value, captured.value.__traceback__
+        )
+    )
+    assert sensitive_value not in str(captured.value)
+    assert sensitive_value not in repr(captured.value)
+    assert sensitive_value not in rendered
+
+
+def test_list_messages_uses_bounded_query_and_preserves_graph_dictionaries(
+    requests_mock,
+):
+    message = {
+        "id": "message-1",
+        "subject": "Subject",
+        "from": {"emailAddress": {"address": "sender@example.test"}},
+        "receivedDateTime": "2026-07-13T00:00:00Z",
+        "body": {"contentType": "html", "content": "<p>Body</p>"},
+        "bodyPreview": "Body",
+        "futureGraphField": {"preserved": True},
+    }
+    requests_mock.get(
+        f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages",
+        json={"value": [message]},
+    )
+
+    result = graph.GraphClient(timeout=(2, 4)).list_messages(
+        "access-secret", "inbox", 30
+    )
+
+    assert result == [message]
+    request = requests_mock.last_request
+    assert request.timeout == (2, 4)
+    assert request.headers["Authorization"] == "Bearer access-secret"
+    assert parse_qs(urlsplit(request.url).query) == {
+        "$top": ["30"],
+        "$orderby": ["receivedDateTime desc"],
+        "$select": [
+            "id,subject,from,receivedDateTime,body,bodyPreview",
+        ],
+    }
+
+
+def test_list_messages_follows_two_pages_and_truncates_at_limit(requests_mock):
+    initial_url = f"{graph.GRAPH_BASE}/me/mailFolders/junkemail/messages"
+    next_link = (
+        f"{graph.GRAPH_BASE}/me/mailFolders/junkemail/messages?$skiptoken=opaque"
+    )
+    first_page = [{"id": f"message-{index}"} for index in range(50)]
+    second_page = [{"id": f"message-{index}"} for index in range(50, 80)]
+    requests_mock.get(
+        initial_url,
+        json={"value": first_page, "@odata.nextLink": next_link},
+    )
+    requests_mock.get(next_link, json={"value": second_page})
+
+    result = graph.GraphClient().list_messages("access-secret", "junkemail", 60)
+
+    assert [message["id"] for message in result] == [
+        f"message-{index}" for index in range(60)
+    ]
+    assert requests_mock.call_count == 2
+    assert parse_qs(urlsplit(requests_mock.request_history[0].url).query)["$top"] == [
+        "50"
+    ]
+    assert parse_qs(urlsplit(requests_mock.request_history[1].url).query) == {
+        "$skiptoken": ["opaque"]
+    }
+
+
+def test_list_messages_accepts_explicit_https_port_443_next_link(requests_mock):
+    initial_url = f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages"
+    next_link = (
+        "https://graph.microsoft.com:443/v1.0/me/mailFolders/inbox/messages"
+        "?$skiptoken=opaque"
+    )
+    requests_mock.get(
+        initial_url,
+        json={"value": [{"id": "first"}], "@odata.nextLink": next_link},
+    )
+    requests_mock.get(next_link, json={"value": [{"id": "second"}]})
+
+    assert graph.GraphClient().list_messages("access-secret", "inbox", 2) == [
+        {"id": "first"},
+        {"id": "second"},
+    ]
+
+
+@pytest.mark.parametrize("folder", [None, "", "Inbox", "sentitems", 42])
+def test_list_messages_rejects_folders_outside_the_allowlist(requests_mock, folder):
+    with pytest.raises(ValueError):
+        graph.GraphClient().list_messages("access-secret", folder, 10)
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("limit", [None, 0, 101, True, 10.5, "10"])
+def test_list_messages_rejects_limits_outside_one_to_one_hundred(requests_mock, limit):
+    with pytest.raises(ValueError):
+        graph.GraphClient().list_messages("access-secret", "inbox", limit)
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("access_token", [None, "", 42])
+def test_list_messages_rejects_invalid_access_tokens_locally(
+    requests_mock, access_token
+):
+    with pytest.raises(ValueError):
+        graph.GraphClient().list_messages(access_token, "inbox", 10)
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("value", [None, {}, "messages"])
+def test_list_messages_requires_a_list_value_on_every_page(requests_mock, value):
+    requests_mock.get(
+        f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages",
+        json={"value": value},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient().list_messages("access-secret", "inbox", 10)
+
+
+@pytest.mark.parametrize(
+    "next_link",
+    [
+        "http://graph.microsoft.com/v1.0/me/messages",
+        "//graph.microsoft.com/v1.0/me/messages",
+        "https://evil.test/v1.0/me/messages",
+        "https://graph.microsoft.com.evil.test/v1.0/me/messages",
+        "https://graph.microsoft.com:444/v1.0/me/messages",
+        "https://graph.microsoft.com:notaport/v1.0/me/messages",
+        "https://user:password@graph.microsoft.com/v1.0/me/messages",
+        "https://graph.microsoft.com/beta/me/messages",
+        "https://graph.microsoft.com/v1.0evil/me/messages",
+        "https://graph.microsoft.com/v1.0/me/messages#fragment",
+        42,
+    ],
+)
+def test_list_messages_rejects_untrusted_next_links(requests_mock, next_link):
+    requests_mock.get(
+        f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages",
+        json={"value": [{"id": "first"}], "@odata.nextLink": next_link},
+    )
+
+    with pytest.raises(graph.UpstreamProtocolError):
+        graph.GraphClient().list_messages("access-secret", "inbox", 2)
+
+    assert requests_mock.call_count == 1
+
+
+def test_list_messages_sanitizes_authorization_and_response_failures(requests_mock):
+    access_secret = "access-secret"
+    response_secret = "response-secret"
+    requests_mock.get(
+        f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages",
+        status_code=503,
+        text=response_secret,
+    )
+
+    with pytest.raises(graph.UpstreamUnavailable) as captured:
+        graph.GraphClient().list_messages(access_secret, "inbox", 10)
+
+    rendered = "".join(
+        traceback.format_exception(
+            type(captured.value), captured.value, captured.value.__traceback__
+        )
+    )
+    for sensitive_value in (access_secret, response_secret):
+        assert sensitive_value not in str(captured.value)
+        assert sensitive_value not in repr(captured.value)
+        assert sensitive_value not in rendered
+
+
+def test_list_messages_maps_network_timeout_without_leaking_authorization(
+    requests_mock,
+):
+    access_secret = "access-secret"
+    requests_mock.get(
+        f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages",
+        exc=requests.Timeout("network-secret"),
+    )
+
+    with pytest.raises(graph.UpstreamUnavailable) as captured:
+        graph.GraphClient().list_messages(access_secret, "inbox", 10)
+
+    rendered = "".join(
+        traceback.format_exception(
+            type(captured.value), captured.value, captured.value.__traceback__
+        )
+    )
+    assert access_secret not in rendered
+    assert "network-secret" not in rendered
